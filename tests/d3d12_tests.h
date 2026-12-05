@@ -290,6 +290,7 @@ decl_test(test_stencil_export_dxil);
 decl_test(test_raytracing);
 decl_test(test_get_resource_tiling);
 decl_test(test_update_tile_mappings);
+decl_test(test_update_tile_mappings_duplicate_tiles);
 decl_test(test_update_tile_mappings_remap_vmem);
 decl_test(test_update_tile_mappings_remap_smem);
 decl_test(test_sampler_border_color);
