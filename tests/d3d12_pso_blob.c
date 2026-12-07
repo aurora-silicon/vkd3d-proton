@@ -26,14 +26,46 @@
 void test_get_cached_blob(void)
 {
     D3D12_COMPUTE_PIPELINE_STATE_DESC compute_desc;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics_desc;
     D3D12_ROOT_SIGNATURE_DESC root_signature_desc;
     ID3D12RootSignature *root_signature_alt;
     ID3D12RootSignature *root_signature;
     struct test_context context;
     ID3D12PipelineState *state;
     ID3D12Device *device;
+    ID3DBlob *blob2;
     ID3DBlob *blob;
     HRESULT hr;
+
+#if 0
+    float4 main() : SV_POSITION {
+            return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+#endif
+    static const DWORD vs_dxbc[] =
+    {
+        0x43425844, 0xae39b246, 0xddd05b5a, 0x5057a6a2, 0x034461ee, 0x00000001, 0x000000b8, 0x00000003,
+        0x0000002c, 0x0000003c, 0x00000070, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x0000002c, 0x00000001, 0x00000008, 0x00000020, 0x00000000, 0x00000001, 0x00000003, 0x00000000,
+        0x0000000f, 0x505f5653, 0x5449534f, 0x004e4f49, 0x58454853, 0x00000040, 0x00010050, 0x00000010,
+        0x0100086a, 0x04000067, 0x001020f2, 0x00000000, 0x00000001, 0x08000036, 0x001020f2, 0x00000000,
+        0x00004002, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0100003e,
+    };
+
+#if 0
+    float4 main() : SV_TARGET {
+            return float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+#endif
+    static const DWORD ps_dxbc[] =
+    {
+        0x43425844, 0x29b14cf3, 0xb991cf90, 0x9e455ffc, 0x4675b046, 0x00000001, 0x000000b4, 0x00000003,
+        0x0000002c, 0x0000003c, 0x00000070, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x0000002c, 0x00000001, 0x00000008, 0x00000020, 0x00000000, 0x00000000, 0x00000003, 0x00000000,
+        0x0000000f, 0x545f5653, 0x45475241, 0xabab0054, 0x58454853, 0x0000003c, 0x00000050, 0x0000000f,
+        0x0100086a, 0x03000065, 0x001020f2, 0x00000000, 0x08000036, 0x001020f2, 0x00000000, 0x00004002,
+        0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x0100003e,
+    };
 
 #if 0
     [numthreads(1,1,1)]
@@ -94,7 +126,25 @@ void test_get_cached_blob(void)
             &compute_desc, &IID_ID3D12PipelineState, (void**)&state);
     ok(hr == S_OK, "Failed to create compute pipeline, hr %#x.\n", (int)hr);
 
+    /* GetCachedBlob on a cache-restored PSO must still serialize the pipeline cache, not a 112-byte dummy blob. */
+    hr = ID3D12PipelineState_GetCachedBlob(state, &blob2);
+    ok(hr == S_OK, "Failed to get cached blob from restored compute PSO, hr %#x.\n", (int)hr);
+    if (ID3D10Blob_GetBufferSize(blob) > 112)
+        ok(ID3D10Blob_GetBufferSize(blob2) > 112,
+                "Restored compute PSO cached blob looks like a metadata-only dummy (%zu bytes).\n",
+                ID3D10Blob_GetBufferSize(blob2));
     ID3D12PipelineState_Release(state);
+
+    compute_desc.CachedPSO.pCachedBlob = ID3D10Blob_GetBufferPointer(blob2);
+    compute_desc.CachedPSO.CachedBlobSizeInBytes = ID3D10Blob_GetBufferSize(blob2);
+    hr = ID3D12Device_CreateComputePipelineState(device,
+            &compute_desc, &IID_ID3D12PipelineState, (void**)&state);
+    ok(hr == S_OK, "Failed to create compute pipeline from re-exported blob, hr %#x.\n", (int)hr);
+    ID3D12PipelineState_Release(state);
+    ID3D10Blob_Release(blob2);
+
+    compute_desc.CachedPSO.pCachedBlob = ID3D10Blob_GetBufferPointer(blob);
+    compute_desc.CachedPSO.CachedBlobSizeInBytes = ID3D10Blob_GetBufferSize(blob);
 
     /* Using mismatched shader code must fail. */
     compute_desc.CS.pShaderBytecode = cs_dxbc_2;
@@ -111,10 +161,58 @@ void test_get_cached_blob(void)
             &compute_desc, &IID_ID3D12PipelineState, (void**)&state);
     ok(hr == E_INVALIDARG, "Unexpected hr %#x.\n", (int)hr);
 
+    ID3D10Blob_Release(blob);
+
+    /* Repeat the GetCachedBlob -> restore -> GetCachedBlob -> restore round-trip for a graphics PSO. */
+    memset(&graphics_desc, 0, sizeof(graphics_desc));
+    graphics_desc.pRootSignature = root_signature;
+    graphics_desc.VS.pShaderBytecode = vs_dxbc;
+    graphics_desc.VS.BytecodeLength = sizeof(vs_dxbc);
+    graphics_desc.PS.pShaderBytecode = ps_dxbc;
+    graphics_desc.PS.BytecodeLength = sizeof(ps_dxbc);
+    graphics_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    graphics_desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+    graphics_desc.RasterizerState.FrontCounterClockwise = true;
+    graphics_desc.SampleMask = 0x1;
+    graphics_desc.SampleDesc.Count = 1;
+    graphics_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    graphics_desc.NumRenderTargets = 1;
+    graphics_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    hr = ID3D12Device_CreateGraphicsPipelineState(device,
+            &graphics_desc, &IID_ID3D12PipelineState, (void**)&state);
+    ok(hr == S_OK, "Failed to create graphics pipeline, hr %#x.\n", (int)hr);
+    hr = ID3D12PipelineState_GetCachedBlob(state, &blob);
+    ok(hr == S_OK, "Failed to get graphics cached blob, hr %#x.\n", (int)hr);
+    ok(ID3D10Blob_GetBufferSize(blob) > 0, "Graphics cached blob is empty.\n");
+    ID3D12PipelineState_Release(state);
+
+    graphics_desc.CachedPSO.pCachedBlob = ID3D10Blob_GetBufferPointer(blob);
+    graphics_desc.CachedPSO.CachedBlobSizeInBytes = ID3D10Blob_GetBufferSize(blob);
+    hr = ID3D12Device_CreateGraphicsPipelineState(device,
+            &graphics_desc, &IID_ID3D12PipelineState, (void**)&state);
+    ok(hr == S_OK, "Failed to restore graphics pipeline from cached blob, hr %#x.\n", (int)hr);
+
+    hr = ID3D12PipelineState_GetCachedBlob(state, &blob2);
+    ok(hr == S_OK, "Failed to get cached blob from restored graphics PSO, hr %#x.\n", (int)hr);
+    if (ID3D10Blob_GetBufferSize(blob) > 112)
+        ok(ID3D10Blob_GetBufferSize(blob2) > 112,
+                "Restored graphics PSO cached blob looks like a metadata-only dummy (%zu bytes).\n",
+                ID3D10Blob_GetBufferSize(blob2));
+    ID3D12PipelineState_Release(state);
+
+    graphics_desc.CachedPSO.pCachedBlob = ID3D10Blob_GetBufferPointer(blob2);
+    graphics_desc.CachedPSO.CachedBlobSizeInBytes = ID3D10Blob_GetBufferSize(blob2);
+    hr = ID3D12Device_CreateGraphicsPipelineState(device,
+            &graphics_desc, &IID_ID3D12PipelineState, (void**)&state);
+    ok(hr == S_OK, "Failed to restore graphics pipeline from re-exported blob, hr %#x.\n", (int)hr);
+    ID3D12PipelineState_Release(state);
+
+    ID3D10Blob_Release(blob2);
+    ID3D10Blob_Release(blob);
+
     ID3D12RootSignature_Release(root_signature);
     ID3D12RootSignature_Release(root_signature_alt);
-
-    ID3D10Blob_Release(blob);
     destroy_test_context(&context);
 }
 

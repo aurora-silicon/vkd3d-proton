@@ -7382,15 +7382,13 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
     if (object->pso_is_fully_dynamic)
         d3d12_pipeline_state_destroy_shader_modules(object, device);
 
-    /* We don't expect to serialize the PSO blob if we loaded it from cache.
-     * Free the cache now to save on memory. */
     if (desc_cached_pso->blob.CachedBlobSizeInBytes)
     {
-        VK_CALL(vkDestroyPipelineCache(device->vk_device, object->vk_pso_cache, NULL));
-        object->vk_pso_cache = VK_NULL_HANDLE;
-
-        /* Set this explicitly so we avoid attempting to touch code[i] when serializing the PSO blob.
-         * We are at risk of compiling code on the fly in some upcoming situations. */
+        /* Keep object->vk_pso_cache alive so GetCachedBlob() and StorePipeline()
+         * serialize the driver pipeline cache instead of emitting a metadata-only
+         * dummy blob. Still mark pso_is_loaded_from_cached_blob so serialization
+         * never touches code[i], which is freed above and may be populated on the
+         * fly by late fallback compilation. */
         object->pso_is_loaded_from_cached_blob = true;
     }
     else if (device->disk_cache.library)
