@@ -2564,6 +2564,25 @@ static inline struct d3d12_pipeline_state *impl_from_ID3D12PipelineState(ID3D12P
 /* ID3D12PipelineLibrary */
 typedef ID3D12PipelineLibrary1 d3d12_pipeline_library_iface;
 
+struct vkd3d_spirv_cache_entry;
+
+#define VKD3D_SPIRV_CACHE_BUCKET_COUNT 4096u
+#define VKD3D_SPIRV_CACHE_MAX_BYTES (128u * 1024u * 1024u)
+
+struct vkd3d_spirv_cache
+{
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    struct vkd3d_spirv_cache_entry **buckets;
+    struct list lru_list;
+    size_t total_bytes;
+    size_t entry_count;
+    bool initialized;
+};
+
+void vkd3d_spirv_cache_init(struct vkd3d_spirv_cache *cache);
+void vkd3d_spirv_cache_cleanup(struct vkd3d_spirv_cache *cache);
+
 struct vkd3d_pipeline_library_disk_cache_item
 {
     struct d3d12_pipeline_state *state;
@@ -5955,6 +5974,7 @@ struct d3d12_device
     struct vkd3d_sampler_state sampler_state;
     struct vkd3d_shader_debug_ring debug_ring;
     struct vkd3d_pipeline_library_disk_cache disk_cache;
+    struct vkd3d_spirv_cache spirv_cache;
     struct vkd3d_global_descriptor_buffer global_descriptor_buffer;
     struct vkd3d_address_binding_tracker address_binding_tracker;
     rwlock_t vertex_input_lock;
