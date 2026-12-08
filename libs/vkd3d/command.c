@@ -5812,6 +5812,382 @@ static void d3d12_command_list_execute_deferred_clear(struct d3d12_command_list 
             clear->clear_aspects, &clear->clear_value, 0u, NULL, VK_ATTACHMENT_LOAD_OP_CLEAR);
 }
 
+static void d3d12_command_list_execute_deferred_clear_pass(struct d3d12_command_list *list,
+        const struct vkd3d_deferred_clear *const *batch, unsigned int batch_count,
+        VkExtent3D batch_extent, uint32_t batch_layer_count)
+{
+    VkRenderingAttachmentInfo color_attachments[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    VkImageMemoryBarrier2 pre_barriers[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2];
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    VkRenderingAttachmentInfo depth_attachment, stencil_attachment;
+    VkImageMemoryBarrier2 post_barriers[2];
+    VkDependencyInfo pre_dep_info, post_dep_info;
+    VkRenderingInfo rendering_info;
+    unsigned int b, i;
+
+    if (batch_count == 1)
+    {
+        d3d12_command_list_execute_deferred_clear(list, batch[0]);
+        return;
+    }
+
+    memset(&rendering_info, 0, sizeof(rendering_info));
+    rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    rendering_info.flags = d3d12_device_get_rendering_flags(list->device);
+    rendering_info.renderArea.offset.x = 0;
+    rendering_info.renderArea.offset.y = 0;
+    rendering_info.renderArea.extent.width = batch_extent.width;
+    rendering_info.renderArea.extent.height = batch_extent.height;
+    rendering_info.layerCount = batch_layer_count;
+    rendering_info.pColorAttachments = color_attachments;
+
+    memset(&pre_dep_info, 0, sizeof(pre_dep_info));
+    pre_dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    pre_dep_info.pImageMemoryBarriers = pre_barriers;
+
+    memset(&post_dep_info, 0, sizeof(post_dep_info));
+    post_dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    post_dep_info.pImageMemoryBarriers = post_barriers;
+
+    for (b = 0; b < batch_count; b++)
+    {
+        const struct vkd3d_deferred_clear *clear = batch[b];
+        struct d3d12_resource *resource = clear->resource;
+        struct vkd3d_view *view = clear->view;
+        VkImageAspectFlags clear_aspects = clear->clear_aspects;
+        VkImageLayout initial_layouts[2];
+        VkImageLayout rp_layouts[2];
+        VkImageLayout final_layouts[2];
+        VkPipelineStageFlags2 stages;
+        VkAccessFlags2 access;
+        bool requires_discard_barrier;
+        bool separate_ds_layouts;
+
+        list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
+
+        memset(initial_layouts, 0, sizeof(initial_layouts));
+        memset(rp_layouts, 0, sizeof(rp_layouts));
+        memset(final_layouts, 0, sizeof(final_layouts));
+
+        separate_ds_layouts = view->format->vk_aspect_mask == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                clear_aspects != view->format->vk_aspect_mask;
+
+        if (clear_aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+        {
+            uint32_t plane_optimal_mask, plane_write_mask = 0;
+
+            memset(&depth_attachment, 0, sizeof(depth_attachment));
+            depth_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            depth_attachment.imageView = view->vk_image_view;
+            depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            depth_attachment.clearValue = clear->clear_value;
+            stencil_attachment = depth_attachment;
+
+            if (clear_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+            {
+                depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                rendering_info.pDepthAttachment = &depth_attachment;
+                plane_write_mask |= VKD3D_DEPTH_PLANE_OPTIMAL;
+            }
+            if (clear_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+            {
+                stencil_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                rendering_info.pStencilAttachment = &stencil_attachment;
+                plane_write_mask |= VKD3D_STENCIL_PLANE_OPTIMAL;
+            }
+
+            initial_layouts[0] = d3d12_command_list_get_depth_stencil_resource_layout(list, resource, &plane_optimal_mask);
+            if (separate_ds_layouts)
+            {
+                initial_layouts[1] = vk_separate_stencil_layout(initial_layouts[0]);
+                initial_layouts[0] = vk_separate_depth_layout(initial_layouts[0]);
+            }
+
+            final_layouts[0] = dsv_plane_optimal_mask_to_layout(
+                    d3d12_command_list_notify_dsv_writes(list, resource, view, plane_write_mask),
+                    resource->format->vk_aspect_mask);
+            rp_layouts[0] = dsv_plane_optimal_mask_to_layout(
+                    plane_optimal_mask | plane_write_mask, resource->format->vk_aspect_mask);
+
+            if (separate_ds_layouts)
+            {
+                rp_layouts[1] = vk_separate_stencil_layout(rp_layouts[0]);
+                rp_layouts[0] = vk_separate_depth_layout(rp_layouts[0]);
+                final_layouts[1] = vk_separate_stencil_layout(final_layouts[0]);
+                final_layouts[0] = vk_separate_depth_layout(final_layouts[0]);
+
+                depth_attachment.imageLayout = rp_layouts[0];
+                stencil_attachment.imageLayout = rp_layouts[1];
+            }
+            else
+            {
+                depth_attachment.imageLayout = rp_layouts[0];
+                stencil_attachment.imageLayout = rp_layouts[0];
+            }
+
+            stages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
+        else
+        {
+            VkRenderingAttachmentInfo *att = &color_attachments[rendering_info.colorAttachmentCount++];
+
+            memset(att, 0, sizeof(*att));
+            att->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            att->imageView = view->vk_image_view;
+            att->imageLayout = d3d12_resource_pick_layout(resource, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            att->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            att->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att->clearValue = clear->clear_value;
+
+            initial_layouts[0] = att->imageLayout;
+            rp_layouts[0] = att->imageLayout;
+            final_layouts[0] = att->imageLayout;
+
+            stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        }
+
+        requires_discard_barrier = d3d12_resource_may_alias_other_resources(resource);
+        if (separate_ds_layouts)
+        {
+            if (initial_layouts[0] != rp_layouts[0] || initial_layouts[1] != rp_layouts[1])
+                requires_discard_barrier = true;
+        }
+        else if (initial_layouts[0] != rp_layouts[0])
+        {
+            requires_discard_barrier = true;
+        }
+
+        if (resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        {
+            if (view->info.texture.layer_idx != 0 || view->info.texture.layer_count < resource->desc.DepthOrArraySize)
+                requires_discard_barrier = false;
+        }
+
+        if (requires_discard_barrier)
+        {
+            if (separate_ds_layouts)
+            {
+                if (clear_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+                    initial_layouts[0] = VK_IMAGE_LAYOUT_UNDEFINED;
+                if (clear_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+                    initial_layouts[1] = VK_IMAGE_LAYOUT_UNDEFINED;
+            }
+            else
+            {
+                initial_layouts[0] = VK_IMAGE_LAYOUT_UNDEFINED;
+            }
+        }
+
+        for (i = 0; i < (separate_ds_layouts ? 2u : 1u); i++)
+        {
+            if (initial_layouts[i] != rp_layouts[i])
+            {
+                VkImageMemoryBarrier2 *barrier = &pre_barriers[pre_dep_info.imageMemoryBarrierCount++];
+
+                memset(barrier, 0, sizeof(*barrier));
+                barrier->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                barrier->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier->image = resource->res.vk_image;
+                barrier->srcStageMask = stages;
+                barrier->srcAccessMask = access;
+                barrier->dstStageMask = stages;
+                barrier->dstAccessMask = access;
+                barrier->oldLayout = initial_layouts[i];
+                barrier->newLayout = rp_layouts[i];
+                barrier->subresourceRange.aspectMask = view->format->vk_aspect_mask;
+                barrier->subresourceRange.baseMipLevel = view->info.texture.miplevel_idx;
+                barrier->subresourceRange.levelCount = 1;
+                barrier->subresourceRange.baseArrayLayer = view->info.texture.layer_idx;
+                barrier->subresourceRange.layerCount = view->info.texture.layer_count;
+
+                if (resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                {
+                    barrier->subresourceRange.baseArrayLayer = 0;
+                    barrier->subresourceRange.layerCount = 1;
+                }
+
+                if (separate_ds_layouts)
+                    barrier->subresourceRange.aspectMask = i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+            }
+
+            if (rp_layouts[i] != final_layouts[i])
+            {
+                VkImageMemoryBarrier2 *barrier = &post_barriers[post_dep_info.imageMemoryBarrierCount++];
+                assert(view->format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+
+                memset(barrier, 0, sizeof(*barrier));
+                barrier->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                barrier->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier->image = resource->res.vk_image;
+                barrier->srcStageMask = stages;
+                barrier->dstStageMask = stages;
+                barrier->srcAccessMask = access;
+                barrier->dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+                barrier->oldLayout = rp_layouts[i];
+                barrier->newLayout = final_layouts[i];
+                barrier->subresourceRange.aspectMask = view->format->vk_aspect_mask;
+                barrier->subresourceRange.baseMipLevel = view->info.texture.miplevel_idx;
+                barrier->subresourceRange.levelCount = 1;
+                barrier->subresourceRange.baseArrayLayer = view->info.texture.layer_idx;
+                barrier->subresourceRange.layerCount = view->info.texture.layer_count;
+
+                if (resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                {
+                    barrier->subresourceRange.baseArrayLayer = 0;
+                    barrier->subresourceRange.layerCount = 1;
+                }
+
+                if (separate_ds_layouts)
+                    barrier->subresourceRange.aspectMask = i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+            }
+        }
+    }
+
+    d3d12_command_list_debug_mark_begin_region(list, "Clear");
+
+    if (pre_dep_info.imageMemoryBarrierCount)
+    {
+        VKD3D_BREADCRUMB_TAG("clear-barrier");
+        VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &pre_dep_info));
+        d3d12_command_list_check_render_pass_validation(list, NULL, true);
+    }
+
+    VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
+    VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
+    d3d12_command_list_sync_tiler_renderpass_writes(list, &rendering_info);
+
+    if (post_dep_info.imageMemoryBarrierCount)
+    {
+        VKD3D_BREADCRUMB_TAG("clear-barrier");
+        VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &post_dep_info));
+        d3d12_command_list_check_render_pass_validation(list, NULL, true);
+    }
+
+    for (b = 0; b < batch_count; b++)
+    {
+        VKD3D_BREADCRUMB_TAG("clear-view-cookie");
+        VKD3D_BREADCRUMB_COOKIE(batch[b]->view->cookie.index);
+        VKD3D_BREADCRUMB_RESOURCE(batch[b]->resource);
+        VKD3D_BREADCRUMB_COMMAND(CLEAR_PASS);
+    }
+
+    d3d12_command_list_debug_mark_end_region(list);
+}
+
+static void d3d12_command_list_execute_deferred_clear_batch(struct d3d12_command_list *list,
+        const struct vkd3d_deferred_clear *clears, unsigned int clear_count)
+{
+    const struct vkd3d_deferred_clear *batch[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
+    VkImageSubresourceRange subresources[VKD3D_MAX_DEFERRED_CLEAR_COUNT];
+    bool executed[VKD3D_MAX_DEFERRED_CLEAR_COUNT];
+    unsigned int max_color_attachments;
+    unsigned int seed, i, k;
+
+    if (!clear_count)
+        return;
+
+    if (clear_count == 1)
+    {
+        d3d12_command_list_execute_deferred_clear(list, &clears[0]);
+        return;
+    }
+
+    assert(clear_count <= VKD3D_MAX_DEFERRED_CLEAR_COUNT);
+
+    max_color_attachments = min(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
+            list->device->device_info.properties2.properties.limits.maxColorAttachments);
+
+    memset(executed, 0, clear_count * sizeof(executed[0]));
+    for (i = 0; i < clear_count; i++)
+        subresources[i] = vk_subresource_range_from_view(clears[i].view);
+
+    for (seed = 0; seed < clear_count; seed++)
+    {
+        VkExtent3D batch_extent;
+        uint32_t batch_layer_count;
+        uint32_t batch_sample_count;
+        unsigned int batch_count = 0;
+        unsigned int color_count = 0;
+        bool has_ds = false;
+
+        if (executed[seed])
+            continue;
+
+        batch[batch_count++] = &clears[seed];
+        executed[seed] = true;
+
+        batch_extent = d3d12_resource_get_view_subresource_extent(clears[seed].resource, clears[seed].view);
+        batch_layer_count = clears[seed].view->info.texture.layer_count;
+        batch_sample_count = clears[seed].resource->desc.SampleDesc.Count;
+
+        if (clears[seed].clear_aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+            has_ds = true;
+        else
+            color_count = 1;
+
+        for (i = seed + 1; i < clear_count; i++)
+        {
+            VkExtent3D cand_extent;
+            bool is_color, overlaps;
+
+            if (executed[i])
+                continue;
+
+            is_color = !(clears[i].clear_aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+            if (is_color)
+            {
+                if (color_count >= max_color_attachments)
+                    continue;
+            }
+            else if (has_ds)
+            {
+                continue;
+            }
+
+            if (clears[i].view->info.texture.layer_count != batch_layer_count ||
+                    clears[i].resource->desc.SampleDesc.Count != batch_sample_count)
+                continue;
+
+            cand_extent = d3d12_resource_get_view_subresource_extent(clears[i].resource, clears[i].view);
+            if (cand_extent.width != batch_extent.width || cand_extent.height != batch_extent.height)
+                continue;
+
+            overlaps = false;
+            for (k = 0; k < batch_count && !overlaps; k++)
+            {
+                VkImageSubresourceRange batch_sub = vk_subresource_range_from_view(batch[k]->view);
+                overlaps = vkd3d_check_subresource_overlap(clears[i].resource, &subresources[i],
+                        batch[k]->resource, &batch_sub);
+            }
+            for (k = seed + 1; k < i && !overlaps; k++)
+            {
+                if (!executed[k])
+                {
+                    overlaps = vkd3d_check_subresource_overlap(clears[i].resource, &subresources[i],
+                            clears[k].resource, &subresources[k]);
+                }
+            }
+            if (overlaps)
+                continue;
+
+            batch[batch_count++] = &clears[i];
+            executed[i] = true;
+            if (is_color)
+                color_count++;
+            else
+                has_ds = true;
+        }
+
+        d3d12_command_list_execute_deferred_clear_pass(list, batch, batch_count,
+                batch_extent, batch_layer_count);
+    }
+}
+
 static bool vkd3d_check_rtv_overlap(const struct d3d12_rtv_desc *rtv,
         struct d3d12_resource *resource, const VkImageSubresourceRange *subresources)
 {
@@ -5867,7 +6243,9 @@ static void d3d12_command_list_flush_discards(struct d3d12_command_list *list,
 static void d3d12_command_list_flush_clears(struct d3d12_command_list *list,
         struct d3d12_resource *resource, const VkImageSubresourceRange *subresources)
 {
+    struct vkd3d_deferred_clear pending[VKD3D_MAX_DEFERRED_CLEAR_COUNT];
     VkImageSubresourceRange clear_subresources;
+    unsigned int pending_count = 0;
     unsigned int src, dst;
 
     if (list->deferred_clear_count)
@@ -5884,7 +6262,7 @@ static void d3d12_command_list_flush_clears(struct d3d12_command_list *list,
         if (vkd3d_check_subresource_overlap(resource, subresources,
                 clear->resource, &clear_subresources))
         {
-            d3d12_command_list_execute_deferred_clear(list, clear);
+            pending[pending_count++] = *clear;
         }
         else
         {
@@ -5897,13 +6275,17 @@ static void d3d12_command_list_flush_clears(struct d3d12_command_list *list,
 
     list->deferred_clear_count = dst;
 
+    d3d12_command_list_execute_deferred_clear_batch(list, pending, pending_count);
+
     d3d12_command_list_flush_discards(list, resource, subresources);
 }
 
 static void d3d12_command_list_flush_clears_for_rendering(struct d3d12_command_list *list)
 {
+    struct vkd3d_deferred_clear pending[VKD3D_MAX_DEFERRED_CLEAR_COUNT];
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkImageSubresourceRange clear_subresources;
+    unsigned int pending_count = 0;
     VkDependencyInfo dep_info;
     VkMemoryBarrier2 barrier;
     unsigned int src, dst;
@@ -5918,7 +6300,7 @@ static void d3d12_command_list_flush_clears_for_rendering(struct d3d12_command_l
 
         if (d3d12_command_list_resource_overlaps_attachment(list, clear->resource, &clear_subresources))
         {
-            d3d12_command_list_execute_deferred_clear(list, clear);
+            pending[pending_count++] = *clear;
 
             if (clear->clear_aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
             {
@@ -5941,6 +6323,8 @@ static void d3d12_command_list_flush_clears_for_rendering(struct d3d12_command_l
     }
 
     list->deferred_clear_count = dst;
+
+    d3d12_command_list_execute_deferred_clear_batch(list, pending, pending_count);
 
     for (src = 0, dst = 0; src < list->deferred_discard_count; src++)
     {
