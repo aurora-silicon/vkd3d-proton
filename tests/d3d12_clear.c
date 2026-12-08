@@ -2347,3 +2347,147 @@ void test_deferred_clears_dsv_layout(void)
     ID3D12DescriptorHeap_Release(dsv);
     destroy_test_context(&context);
 }
+
+void test_deferred_clears_batching(void)
+{
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT format_support;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[7], dsv_handle;
+    ID3D12DescriptorHeap *rtv_heap, *dsv_heap;
+    ID3D12Resource *rts[7], *ds, *nv12_tex;
+    D3D12_RENDER_TARGET_VIEW_DESC rtv_desc;
+    struct test_context_desc desc;
+    struct test_context context;
+    unsigned int i;
+    HRESULT hr;
+
+    static const float colors[7][4] =
+    {
+        { 1.0f, 0.0f, 0.0f, 1.0f },
+        { 0.0f, 1.0f, 0.0f, 1.0f },
+        { 0.0f, 0.0f, 1.0f, 1.0f },
+        { 1.0f, 1.0f, 0.0f, 1.0f },
+        { 1.0f, 0.0f, 1.0f, 1.0f },
+        { 0.0f, 1.0f, 1.0f, 1.0f },
+        { 0.5f, 0.25f, 0.75f, 1.0f },
+    };
+    static const uint32_t expected_rgba[7] =
+    {
+        0xff0000ffu,
+        0xff00ff00u,
+        0xffff0000u,
+        0xff00ffffu,
+        0xffff00ffu,
+        0xffffff00u,
+        0xffbf4080u,
+    };
+    static const float overwrite_color[4] = { 0.0f, 0.5f, 1.0f, 1.0f };
+    static const uint32_t expected_overwrite = 0xffff8000u;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_pipeline = true;
+    desc.no_render_target = true;
+    desc.no_root_signature = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    rtv_heap = create_cpu_descriptor_heap(context.device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 9);
+    dsv_heap = create_cpu_descriptor_heap(context.device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+
+    /* 6 matching 256x256 RTVs + 1 mismatched 128x128 RTV + 1 matching 256x256 DSV. */
+    for (i = 0; i < 7; i++)
+    {
+        UINT dim = (i < 6) ? 256 : 128;
+        rts[i] = create_default_texture2d(context.device, dim, dim, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        rtvs[i] = get_cpu_handle(context.device, rtv_heap, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, i);
+        ID3D12Device_CreateRenderTargetView(context.device, rts[i], NULL, rtvs[i]);
+    }
+
+    ds = create_default_texture2d(context.device, 256, 256, 1, 1, DXGI_FORMAT_D32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    dsv_handle = get_cpu_handle(context.device, dsv_heap, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 0);
+    ID3D12Device_CreateDepthStencilView(context.device, ds, NULL, dsv_handle);
+
+    /* Part 1: Batch 6 compatible 256x256 RTV clears + 1 256x256 DSV clear + 1 mismatched 128x128 RTV clear. */
+    for (i = 0; i < 6; i++)
+        ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, rtvs[i], colors[i], 0, NULL);
+    ID3D12GraphicsCommandList_ClearDepthStencilView(context.list, dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 0.625f, 0, 0, NULL);
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, rtvs[6], colors[6], 0, NULL);
+
+    /* Flush all deferred clears via transitions to COPY_SOURCE. */
+    for (i = 0; i < 7; i++)
+        transition_resource_state(context.list, rts[i],
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition_resource_state(context.list, ds,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+    for (i = 0; i < 7; i++)
+    {
+        check_sub_resource_uint(rts[i], 0, context.queue, context.list, expected_rgba[i], 1);
+        reset_command_list(context.list, context.allocator);
+    }
+    check_sub_resource_float(ds, 0, context.queue, context.list, 0.625f, 0);
+    reset_command_list(context.list, context.allocator);
+
+    /* Part 2: Overlapping clear ordering — RT0 cleared twice with RT1 in between; second clear must win. */
+    transition_resource_state(context.list, rts[0],
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    transition_resource_state(context.list, rts[1],
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, rtvs[0], colors[0], 0, NULL);
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, rtvs[1], colors[1], 0, NULL);
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, rtvs[0], overwrite_color, 0, NULL);
+
+    transition_resource_state(context.list, rts[0],
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition_resource_state(context.list, rts[1],
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+    check_sub_resource_uint(rts[0], 0, context.queue, context.list, expected_overwrite, 1);
+    reset_command_list(context.list, context.allocator);
+    check_sub_resource_uint(rts[1], 0, context.queue, context.list, expected_rgba[1], 1);
+    reset_command_list(context.list, context.allocator);
+
+    /* Part 3: Planar color format (NV12) clears must be classified as color, not depth/stencil. */
+    memset(&format_support, 0, sizeof(format_support));
+    format_support.Format = DXGI_FORMAT_NV12;
+    hr = ID3D12Device_CheckFeatureSupport(context.device, D3D12_FEATURE_FORMAT_SUPPORT,
+            &format_support, sizeof(format_support));
+    if (SUCCEEDED(hr) && (format_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE nv12_y, nv12_uv;
+        static const float y_color[4] = { 0.5f, 0.0f, 0.0f, 1.0f };
+        static const float uv_color[4] = { 0.25f, 0.75f, 0.0f, 1.0f };
+
+        nv12_tex = create_default_texture2d(context.device, 64, 64, 1, 1, DXGI_FORMAT_NV12,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        nv12_y = get_cpu_handle(context.device, rtv_heap, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 7);
+        nv12_uv = get_cpu_handle(context.device, rtv_heap, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8);
+
+        memset(&rtv_desc, 0, sizeof(rtv_desc));
+        rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        rtv_desc.Format = DXGI_FORMAT_R8_UNORM;
+        rtv_desc.Texture2D.PlaneSlice = 0;
+        ID3D12Device_CreateRenderTargetView(context.device, nv12_tex, &rtv_desc, nv12_y);
+
+        rtv_desc.Format = DXGI_FORMAT_R8G8_UNORM;
+        rtv_desc.Texture2D.PlaneSlice = 1;
+        ID3D12Device_CreateRenderTargetView(context.device, nv12_tex, &rtv_desc, nv12_uv);
+
+        ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, nv12_y, y_color, 0, NULL);
+        ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, nv12_uv, uv_color, 0, NULL);
+        transition_resource_state(context.list, nv12_tex,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        check_sub_resource_uint8(nv12_tex, 0, context.queue, context.list, 0x80, 1);
+        reset_command_list(context.list, context.allocator);
+        ID3D12Resource_Release(nv12_tex);
+    }
+
+    ID3D12Resource_Release(ds);
+    for (i = 0; i < 7; i++)
+        ID3D12Resource_Release(rts[i]);
+    ID3D12DescriptorHeap_Release(dsv_heap);
+    ID3D12DescriptorHeap_Release(rtv_heap);
+    destroy_test_context(&context);
+}
