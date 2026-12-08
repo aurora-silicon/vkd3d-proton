@@ -3557,6 +3557,10 @@ struct d3d12_command_list_sequence
     bool observes_indirect_argument_barrier;
     bool has_post_indirect_barrier_work;
     bool wrote_host_readable;
+    VkPipelineStageFlags2 uav_active_stages;
+    VkPipelineStageFlags2 pending_uav_dst_stages;
+    VkAccessFlags2 pending_uav_dst_access;
+    VkAccessFlags2 pending_uav_dst_rtas_access;
 
     struct d3d12_command_list_clear_uav_tracking clear_uav;
 

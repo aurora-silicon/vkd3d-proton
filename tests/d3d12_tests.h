@@ -261,6 +261,8 @@ decl_test(test_primitive_restart_list_topology_stream_output);
 decl_test(test_read_write_subresource);
 decl_test(test_queue_wait);
 decl_test(test_graphics_compute_queue_synchronization);
+decl_test(test_uav_barrier_compute_burst_to_graphics);
+decl_test(test_uav_barrier_rtas_after_texture_uav);
 decl_test(test_early_depth_stencil_tests);
 decl_test(test_conditional_rendering);
 decl_test(test_bufinfo_instruction_dxbc);
