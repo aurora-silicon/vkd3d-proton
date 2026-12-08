@@ -307,6 +307,7 @@ decl_test(test_clock_calibration);
 decl_test(test_winevulkan_amdxc64_shim_loaded);
 decl_test(test_open_heap_from_address);
 decl_test(test_get_cached_blob);
+decl_test(test_cached_pso_stale_driver_mismatch);
 decl_test(test_pipeline_library);
 decl_test(test_spirv_stage_cache);
 decl_test(test_buffers_oob_behavior_dxbc);

@@ -2478,6 +2478,8 @@ struct d3d12_pipeline_state
     bool root_signature_compat_hash_is_dxbc_derived;
     bool pso_is_loaded_from_cached_blob;
     bool pso_is_fully_dynamic;
+    bool require_cached_pso_hit;
+    bool cached_pso_compile_required;
 
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
@@ -2773,7 +2775,8 @@ HRESULT d3d12_pipeline_library_create(struct d3d12_device *device, const void *b
 VkResult vkd3d_create_pipeline_cache(struct d3d12_device *device,
         size_t size, const void *data, VkPipelineCache *cache);
 HRESULT vkd3d_create_pipeline_cache_from_d3d12_desc(struct d3d12_device *device,
-        const struct d3d12_cached_pipeline_state *state, VkPipelineCache *cache);
+        const struct d3d12_cached_pipeline_state *state, VkPipelineCache *cache,
+        bool *has_pipeline_cache_data);
 HRESULT vkd3d_get_cached_spirv_code_from_d3d12_desc(
         const struct d3d12_cached_pipeline_state *state,
         VkShaderStageFlagBits stage,

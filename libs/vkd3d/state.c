@@ -4404,7 +4404,7 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
     else
         feedback_info.pipelineStageCreationFeedbackCount = 0;
 
-    if (pipeline_info.stage.module == VK_NULL_HANDLE)
+    if (pipeline_info.stage.module == VK_NULL_HANDLE || state->require_cached_pso_hit)
         flags2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 
     if (state->compute.code.meta.flags & VKD3D_SHADER_META_FLAG_DISABLE_OPTIMIZATIONS)
@@ -4459,6 +4459,14 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
     /* Fallback. */
     if (vr == VK_PIPELINE_COMPILE_REQUIRED)
     {
+        if (state->require_cached_pso_hit)
+        {
+            if (VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_LOG))
+                INFO("CachedPSO compute pipeline requires compilation, returning D3D12_ERROR_DRIVER_VERSION_MISMATCH.\n");
+            VK_CALL(vkDestroyShaderModule(device->vk_device, pipeline_info.stage.module, NULL));
+            return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+        }
+
         flags2.flags &= ~VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 
         if (FAILED(hr = vkd3d_compile_shader_stage(state, device,
@@ -6996,14 +7004,22 @@ static HRESULT d3d12_pipeline_state_init_static_pipeline(struct d3d12_pipeline_s
     {
         if (!(graphics->library = d3d12_pipeline_state_create_pipeline_variant(state, NULL, graphics->dsv_format,
                 state->vk_pso_cache, library_flags, &graphics->pipeline_dynamic_states)))
-            return E_OUTOFMEMORY;
+            return state->cached_pso_compile_required ? D3D12_ERROR_DRIVER_VERSION_MISMATCH : E_OUTOFMEMORY;
     }
 
     if (can_compile_pipeline_early)
     {
         if (!(graphics->pipeline = d3d12_pipeline_state_create_pipeline_variant(state, NULL, graphics->dsv_format,
                 state->vk_pso_cache, 0, &graphics->pipeline_dynamic_states)))
-            return E_OUTOFMEMORY;
+        {
+            if (graphics->library)
+            {
+                const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
+                VK_CALL(vkDestroyPipeline(state->device->vk_device, graphics->library, NULL));
+                graphics->library = VK_NULL_HANDLE;
+            }
+            return state->cached_pso_compile_required ? D3D12_ERROR_DRIVER_VERSION_MISMATCH : E_OUTOFMEMORY;
+        }
     }
 
     graphics->dsv_plane_optimal_mask = d3d12_graphics_pipeline_state_get_plane_optimal_mask(graphics);
@@ -7171,6 +7187,7 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
     const struct d3d12_cached_pipeline_state *desc_cached_pso;
     struct d3d12_cached_pipeline_state cached_pso;
     struct d3d12_pipeline_state *object;
+    bool has_pipeline_cache_data = false;
     HRESULT hr;
 
     if (!(object = vkd3d_malloc(sizeof(*object))))
@@ -7268,8 +7285,26 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
     hr = S_OK;
 
     if (!VKD3D_CONFIG_FLAG_IS_SET(GLOBAL_PIPELINE_CACHE))
-        if (FAILED(hr = vkd3d_create_pipeline_cache_from_d3d12_desc(device, desc_cached_pso, &object->vk_pso_cache)))
+        if (FAILED(hr = vkd3d_create_pipeline_cache_from_d3d12_desc(device, desc_cached_pso,
+                &object->vk_pso_cache, &has_pipeline_cache_data)))
             ERR("Failed to create pipeline cache, hr %d.\n", (int)hr);
+
+    /* When the caller supplied an explicit CachedPSO carrying driver pipeline
+     * cache data, fail with D3D12_ERROR_DRIVER_VERSION_MISMATCH if the driver
+     * still requires compilation (e.g. a cached shader binary was rejected by
+     * driver state without bumping pipelineCacheUUID). Per the D3D12 spec,
+     * this lets the application discard the stale blob and rebuild cleanly. */
+    if (SUCCEEDED(hr) &&
+            desc->cached_pso.blob.CachedBlobSizeInBytes &&
+            !desc->cached_pso.library &&
+            desc_cached_pso == &desc->cached_pso &&
+            has_pipeline_cache_data &&
+            object->vk_pso_cache != VK_NULL_HANDLE &&
+            device->device_info.vulkan_1_3_features.pipelineCreationCacheControl &&
+            !VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_IGNORE_MISMATCH_DRIVER))
+    {
+        object->require_cached_pso_hit = true;
+    }
 
     /* By using our own VkPipelineCache, drivers will generally not cache pipelines internally in memory.
      * For games that spam an extreme number of pipelines only to serialize them to pipeline libraries and then
@@ -7319,6 +7354,8 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
         vkd3d_free(object);
         return hr;
     }
+
+    object->require_cached_pso_hit = false;
 
     /* The strategy here is that we need to keep the SPIR-V alive somehow.
      * If we don't need to serialize SPIR-V from the PSO, then we don't need to keep the code alive as pointer/size pairs.
@@ -7563,6 +7600,8 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
     memset(&flags2, 0, sizeof(flags2));
     flags2.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO;
     flags2.flags = graphics->library_create_flags;
+    if (!key && state->require_cached_pso_hit)
+        flags2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 
     memset(&library_info, 0, sizeof(library_info));
     library_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;
@@ -7628,6 +7667,8 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
     struct vkd3d_vertex_input_pipeline_desc vertex_input_desc;
     VkPipelineTessellationStateCreateInfo tessellation_info;
     bool has_vertex_input_state, has_fragment_output_state;
+    bool require_cached_pso_hit = !key && state->require_cached_pso_hit;
+    bool using_shader_identifiers = false;
     VkPipelineCreationFeedbackCreateInfoEXT feedback_info;
     VkPipelineMultisampleStateCreateInfo multisample_info;
     VkPipelineDynamicStateCreateInfo dynamic_create_info;
@@ -7777,7 +7818,10 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
     /* If we're using identifiers, set the appropriate flag. */
     for (i = 0; i < graphics->stage_count; i++)
         if (pipeline_desc.pStages[i].module == VK_NULL_HANDLE)
-            flags2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            using_shader_identifiers = true;
+
+    if (using_shader_identifiers || require_cached_pso_hit)
+        flags2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 
     if (graphics->disable_optimization)
         flags2.flags |= VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT;
@@ -7843,6 +7887,15 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
 
     if (vr == VK_PIPELINE_COMPILE_REQUIRED)
     {
+        if (require_cached_pso_hit)
+        {
+            if (VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_LOG))
+                INFO("CachedPSO graphics pipeline requires compilation, returning D3D12_ERROR_DRIVER_VERSION_MISMATCH.\n");
+            state->cached_pso_compile_required = true;
+            vk_pipeline = VK_NULL_HANDLE;
+            goto err;
+        }
+
         if (FAILED(hr = vkd3d_late_compile_shader_stages(state)))
         {
             ERR("Late compilation of SPIR-V failed.\n");
@@ -7881,7 +7934,8 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
         vkd3d_report_pipeline_creation_feedback_results(&feedback_info);
 
     if (library_flags)
-        graphics->library_create_flags = flags2.flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        graphics->library_create_flags = using_shader_identifiers ?
+                (flags2.flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) : 0;
 
 err:
     /* Clean up any temporary SPIR-V modules we created. */
