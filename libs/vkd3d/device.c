@@ -9304,11 +9304,44 @@ static D3D12_SAMPLER_FEEDBACK_TIER d3d12_device_determine_sampler_feedback_tier(
     return D3D12_SAMPLER_FEEDBACK_TIER_0_9;
 }
 
+static uint32_t d3d12_device_get_max_view_descriptor_buffer_count(struct d3d12_device *device)
+{
+    const VkPhysicalDeviceDescriptorBufferPropertiesEXT *props = &device->device_info.descriptor_buffer_properties;
+    const VkPhysicalDeviceVulkan12Properties *limits = &device->device_info.vulkan_1_2_properties;
+    /* The bindless sets also hold up to VKD3D_BINDLESS_SET_MAX_EXTRA_BINDINGS bindings of
+     * at most 64 descriptors each, plus the descriptor QA pad descriptor. */
+    const uint32_t reserved_count = VKD3D_BINDLESS_SET_MAX_EXTRA_BINDINGS * 64 +
+            VKD3D_DESCRIPTOR_DEBUG_NUM_PAD_DESCRIPTORS;
+    VkDeviceSize count;
+
+    /* Worst case, raw and typed views live side by side in two sets of the same
+     * descriptor buffer (MUTABLE_TYPE_SPLIT_RAW_TYPED without embedding). */
+    count = props->maxResourceDescriptorBufferRange / (2 * vkd3d_bindless_get_mutable_descriptor_type_size(device));
+
+    /* The mutable binding counts against the limit of every type it can hold,
+     * for the set and for each stage, since it is visible to all stages. */
+    count = min(count, limits->maxDescriptorSetUpdateAfterBindUniformBuffers);
+    count = min(count, limits->maxDescriptorSetUpdateAfterBindStorageBuffers);
+    count = min(count, limits->maxDescriptorSetUpdateAfterBindSampledImages);
+    count = min(count, limits->maxDescriptorSetUpdateAfterBindStorageImages);
+    count = min(count, limits->maxPerStageDescriptorUpdateAfterBindUniformBuffers);
+    count = min(count, limits->maxPerStageDescriptorUpdateAfterBindStorageBuffers);
+    count = min(count, limits->maxPerStageDescriptorUpdateAfterBindSampledImages);
+    count = min(count, limits->maxPerStageDescriptorUpdateAfterBindStorageImages);
+    count = min(count, limits->maxPerStageUpdateAfterBindResources);
+
+    if (count < VKD3D_MIN_VIEW_DESCRIPTOR_COUNT + reserved_count)
+        return VKD3D_MIN_VIEW_DESCRIPTOR_COUNT;
+
+    /* Don't report ridiculously large numbers here for safety, same as the descriptor heap path. */
+    return min(16000000, count - reserved_count);
+}
+
 uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device, D3D12_DESCRIPTOR_HEAP_TYPE heap_type)
 {
-    /* For now, hard-code descriptor counts to the minimum numbers required by D3D12.
-     * We could support more based on device capabilities, but that would change
-     * pipeline layouts. */
+    /* Where the device can't tell us more, use the minimum numbers required by D3D12.
+     * Anything derived from device limits must only depend on device properties,
+     * since pipeline layouts and the mutable support check are sized from it. */
     switch (heap_type)
     {
         case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
@@ -9332,6 +9365,13 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device, 
                 count = min(16000000, useable_size >> device->bindless_state.cbv_srv_uav_size_log2);
                 assert(count >= VKD3D_MIN_VIEW_DESCRIPTOR_COUNT);
                 return count;
+            }
+            else if (d3d12_device_uses_descriptor_buffers(device) && device->memory_info.has_gpu_upload_heap &&
+                    device->device_info.mutable_descriptor_features.mutableDescriptorType)
+            {
+                /* Descriptor buffers are plain memory, so the heap is bounded by the
+                 * descriptor buffer range and descriptor count limits. */
+                return d3d12_device_get_max_view_descriptor_buffer_count(device);
             }
             else
             {
