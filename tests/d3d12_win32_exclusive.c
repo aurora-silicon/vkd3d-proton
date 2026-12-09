@@ -328,3 +328,38 @@ done:
 #endif
 }
 
+void test_winevulkan_amdxc64_shim_loaded(void)
+{
+#ifndef _WIN64
+    skip("amdxc64 shim loading only applies to 64-bit Windows/Wine builds.\n");
+#else
+    struct test_context_desc desc;
+    struct test_context context;
+
+    if (!SearchPathA(NULL, "amdxc64.dll", NULL, 0, NULL, NULL))
+    {
+        skip("amdxc64.dll not present in DLL search path.\n");
+        return;
+    }
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_pipeline = true;
+    desc.no_render_target = true;
+    desc.no_root_signature = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    if (!GetModuleHandleA("winevulkan.dll"))
+    {
+        skip("winevulkan.dll not loaded.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    ok(GetModuleHandleA("amdxc64.dll") != NULL,
+            "Expected amdxc64.dll shim to be loaded under winevulkan regardless of vendor.\n");
+
+    destroy_test_context(&context);
+#endif
+}
+

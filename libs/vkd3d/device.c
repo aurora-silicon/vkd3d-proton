@@ -3208,8 +3208,10 @@ static void d3d12_device_init_vendor_hacks(struct d3d12_device *device)
      * Don't bother with 32-bit since 32-bit d3d12 is not really a thing. */
 #ifdef _WIN64
     /* Don't try to load the native amdxc64.dll, that will only crash since AMD's driver will
-     * assume certain things about their own ID3D12Device implementation. */
-    if (GetModuleHandleA("winevulkan.dll") && device->device_info.properties2.properties.vendorID == 0x1002)
+     * assume certain things about their own ID3D12Device implementation.
+     * Under winevulkan it is Proton's shim, which decides by itself what it offers on a device,
+     * so load it whatever the vendor: e.g. it can offer FSR 4 on any device exposing WMMA FP8. */
+    if (GetModuleHandleA("winevulkan.dll"))
     {
         device->vendor_hacks.amdxc64 = LoadLibraryA("amdxc64.dll");
         if (device->vendor_hacks.amdxc64)

@@ -301,6 +301,7 @@ decl_test(test_buffer_feedback_edge_cases_dxil);
 decl_test(test_aliasing_barrier);
 decl_test(test_discard_resource);
 decl_test(test_clock_calibration);
+decl_test(test_winevulkan_amdxc64_shim_loaded);
 decl_test(test_open_heap_from_address);
 decl_test(test_get_cached_blob);
 decl_test(test_pipeline_library);
