@@ -2567,7 +2567,7 @@ typedef ID3D12PipelineLibrary1 d3d12_pipeline_library_iface;
 struct vkd3d_spirv_cache_entry;
 
 #define VKD3D_SPIRV_CACHE_BUCKET_COUNT 4096u
-#define VKD3D_SPIRV_CACHE_MAX_BYTES (128u * 1024u * 1024u)
+#define VKD3D_SPIRV_CACHE_MAX_BYTES (512u * 1024u * 1024u)
 
 struct vkd3d_spirv_cache
 {
