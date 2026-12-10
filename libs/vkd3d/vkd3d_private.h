@@ -2576,7 +2576,14 @@ struct vkd3d_spirv_cache
     struct vkd3d_spirv_cache_entry **buckets;
     struct list lru_list;
     size_t total_bytes;
+    size_t peak_bytes;
     size_t entry_count;
+    /* Counted under mutex, logged every VKD3D_SPIRV_CACHE_LOG_INTERVAL lookups and at cleanup. */
+    uint64_t lookups;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t waits;
+    uint64_t evictions;
     bool initialized;
 };
 

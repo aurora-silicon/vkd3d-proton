@@ -3699,6 +3699,16 @@ static void vkd3d_spirv_cache_bucket_remove(struct vkd3d_spirv_cache *cache,
     }
 }
 
+#define VKD3D_SPIRV_CACHE_LOG_INTERVAL 16384u
+
+static void vkd3d_spirv_cache_log_stats_locked(const struct vkd3d_spirv_cache *cache)
+{
+    INFO("SPIR-V stage cache: %"PRIu64" lookups, %"PRIu64" hits, %"PRIu64" misses, %"PRIu64" waited, "
+            "%"PRIu64" evictions, %zu entries, %zu bytes held (peak %zu).\n",
+            cache->lookups, cache->hits, cache->misses, cache->waits, cache->evictions,
+            cache->entry_count, cache->total_bytes, cache->peak_bytes);
+}
+
 static void vkd3d_spirv_cache_evict_locked(struct vkd3d_spirv_cache *cache)
 {
     while (cache->total_bytes > VKD3D_SPIRV_CACHE_MAX_BYTES && !list_empty(&cache->lru_list))
@@ -3711,6 +3721,7 @@ static void vkd3d_spirv_cache_evict_locked(struct vkd3d_spirv_cache *cache)
         vkd3d_spirv_cache_bucket_remove(cache, bucket, victim);
         cache->total_bytes -= victim->approx_bytes;
         cache->entry_count--;
+        cache->evictions++;
         vkd3d_spirv_cache_entry_free(victim);
     }
 }
@@ -3748,6 +3759,7 @@ void vkd3d_spirv_cache_cleanup(struct vkd3d_spirv_cache *cache)
         return;
 
     pthread_mutex_lock(&cache->mutex);
+    vkd3d_spirv_cache_log_stats_locked(cache);
     for (i = 0; i < VKD3D_SPIRV_CACHE_BUCKET_COUNT; i++)
     {
         struct vkd3d_spirv_cache_entry *entry = cache->buckets[i];
@@ -3780,6 +3792,7 @@ static int vkd3d_spirv_cache_compile(struct vkd3d_spirv_cache *cache,
 {
     struct vkd3d_spirv_cache_entry *entry, *placeholder;
     struct vkd3d_spirv_cache_key key;
+    bool waited = false;
     unsigned int bucket;
     void *duped_code;
     char *duped_name;
@@ -3790,6 +3803,8 @@ static int vkd3d_spirv_cache_compile(struct vkd3d_spirv_cache *cache,
     bucket = vkd3d_spirv_cache_bucket_index(&key);
 
     pthread_mutex_lock(&cache->mutex);
+    if (!(++cache->lookups % VKD3D_SPIRV_CACHE_LOG_INTERVAL))
+        vkd3d_spirv_cache_log_stats_locked(cache);
     for (;;)
     {
         for (entry = cache->buckets[bucket]; entry; entry = entry->hash_next)
@@ -3803,6 +3818,9 @@ static int vkd3d_spirv_cache_compile(struct vkd3d_spirv_cache *cache,
 
         if (entry->compiling)
         {
+            if (!waited)
+                cache->waits++;
+            waited = true;
             pthread_cond_wait(&cache->cond, &cache->mutex);
             continue;
         }
@@ -3850,10 +3868,12 @@ static int vkd3d_spirv_cache_compile(struct vkd3d_spirv_cache *cache,
 
         list_remove(&entry->lru_entry);
         list_add_head(&cache->lru_list, &entry->lru_entry);
+        cache->hits++;
         pthread_mutex_unlock(&cache->mutex);
         return VKD3D_OK;
     }
 
+    cache->misses++;
     placeholder = vkd3d_calloc(1, sizeof(*placeholder));
     if (!placeholder)
     {
@@ -3919,6 +3939,7 @@ static int vkd3d_spirv_cache_compile(struct vkd3d_spirv_cache *cache,
     placeholder->compiling = false;
     list_add_head(&cache->lru_list, &placeholder->lru_entry);
     cache->total_bytes += placeholder->approx_bytes;
+    cache->peak_bytes = max(cache->peak_bytes, cache->total_bytes);
     cache->entry_count++;
     vkd3d_spirv_cache_evict_locked(cache);
     pthread_cond_broadcast(&cache->cond);
