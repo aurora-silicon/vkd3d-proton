@@ -282,6 +282,12 @@ i.e. SPIR-V and PSO driver cache blob.
 automatically enabled based on app-profiles if relevant in the future if applications manage the caches better
 than vkd3d-proton can do automagically.
 
+With `VKD3D_CONFIG=pipeline_library_app_cache` and `VKD3D_SHADER_CACHE_PATH` naming a directory,
+vkd3d-proton keeps the DXIL/DXBC to SPIR-V translations of individual shader stages in
+`vkd3d-proton.spirv-stages.cache` there. Unlike the application's cached pipelines, these stay valid
+across driver updates (they depend only on the vkd3d-proton build and device capabilities),
+so pipelines recreated after a driver update skip shader translation. The file is bounded at 2 GiB.
+
 ## CPU profiling (development)
 
 Pass `-Denable_profiling=true` to Meson to enable a profiled build. With a profiled build, use `VKD3D_PROFILE_PATH` environment variable.

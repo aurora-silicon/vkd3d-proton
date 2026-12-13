@@ -3740,9 +3740,9 @@ static void vkd3d_spirv_cache_bucket_remove(struct vkd3d_spirv_cache *cache,
 static void vkd3d_spirv_cache_log_stats_locked(const struct vkd3d_spirv_cache *cache)
 {
     INFO("SPIR-V stage cache: %"PRIu64" lookups, %"PRIu64" hits, %"PRIu64" misses, %"PRIu64" waited, "
-            "%"PRIu64" evictions, %zu entries, %zu bytes held (peak %zu).\n",
+            "%"PRIu64" evictions, %zu entries, %zu bytes held (peak %zu), %"PRIu64" disk hits, %"PRIu64" disk stores.\n",
             cache->lookups, cache->hits, cache->misses, cache->waits, cache->evictions,
-            cache->entry_count, cache->total_bytes, cache->peak_bytes);
+            cache->entry_count, cache->total_bytes, cache->peak_bytes, cache->disk_hits, cache->disk_stores);
 }
 
 static void vkd3d_spirv_cache_evict_locked(struct vkd3d_spirv_cache *cache)
@@ -3762,7 +3762,7 @@ static void vkd3d_spirv_cache_evict_locked(struct vkd3d_spirv_cache *cache)
     }
 }
 
-void vkd3d_spirv_cache_init(struct vkd3d_spirv_cache *cache)
+void vkd3d_spirv_cache_init(struct vkd3d_spirv_cache *cache, struct d3d12_device *device)
 {
     memset(cache, 0, sizeof(*cache));
     if (!(cache->buckets = vkd3d_calloc(VKD3D_SPIRV_CACHE_BUCKET_COUNT, sizeof(*cache->buckets))))
@@ -3784,6 +3784,7 @@ void vkd3d_spirv_cache_init(struct vkd3d_spirv_cache *cache)
     }
 
     list_init(&cache->lru_list);
+    vkd3d_spirv_disk_cache_init(&cache->disk, device);
     cache->initialized = true;
 }
 
@@ -3794,6 +3795,7 @@ void vkd3d_spirv_cache_cleanup(struct vkd3d_spirv_cache *cache)
     if (!cache->initialized)
         return;
 
+    vkd3d_spirv_disk_cache_cleanup(&cache->disk);
     pthread_mutex_lock(&cache->mutex);
     vkd3d_spirv_cache_log_stats_locked(cache);
     for (i = 0; i < VKD3D_SPIRV_CACHE_BUCKET_COUNT; i++)
@@ -3818,6 +3820,128 @@ void vkd3d_spirv_cache_cleanup(struct vkd3d_spirv_cache *cache)
     cache->initialized = false;
 }
 
+/* Entry of the SPIR-V stage archive: this header, varint-encoded SPIR-V, the mesh shader stage output map
+ * as 4 words per entry (semantic index, location, component, flags) and its NUL-terminated semantic names. */
+struct vkd3d_spirv_disk_payload
+{
+    struct vkd3d_spirv_cache_key key;
+    struct vkd3d_shader_meta meta;
+    uint32_t spirv_word_count;
+    uint32_t varint_size;
+    uint32_t io_entry_count;
+    uint32_t io_string_size;
+};
+STATIC_ASSERT(sizeof(struct vkd3d_spirv_disk_payload) == 80);
+
+static void vkd3d_spirv_cache_store_to_disk(struct vkd3d_spirv_cache *cache, const struct vkd3d_spirv_cache_key *key,
+        const struct vkd3d_shader_code *spirv_code, const struct vkd3d_shader_stage_io_map *io_map)
+{
+    size_t word_count = spirv_code->size / sizeof(uint32_t);
+    struct vkd3d_spirv_disk_payload payload;
+    uint8_t *data, *ptr;
+    uint32_t words[4];
+    size_t size, len;
+    size_t i;
+
+    memset(&payload, 0, sizeof(payload));
+    payload.key = *key;
+    payload.meta = spirv_code->meta;
+    payload.spirv_word_count = word_count;
+    payload.varint_size = vkd3d_compute_size_varint(spirv_code->code, word_count);
+    if (io_map)
+    {
+        payload.io_entry_count = io_map->entry_count;
+        for (i = 0; i < io_map->entry_count; i++)
+            payload.io_string_size += strlen(io_map->entries[i].semantic_name) + 1;
+    }
+
+    size = sizeof(payload) + payload.varint_size + payload.io_entry_count * sizeof(words) + payload.io_string_size;
+    if (!(data = vkd3d_malloc(size)))
+        return;
+
+    memcpy(data, &payload, sizeof(payload));
+    ptr = vkd3d_encode_varint(data + sizeof(payload), spirv_code->code, word_count);
+    for (i = 0; i < payload.io_entry_count; i++)
+    {
+        words[0] = io_map->entries[i].semantic_index;
+        words[1] = io_map->entries[i].vk_location;
+        words[2] = io_map->entries[i].vk_component;
+        words[3] = io_map->entries[i].vk_flags;
+        memcpy(ptr, words, sizeof(words));
+        ptr += sizeof(words);
+    }
+    for (i = 0; i < payload.io_entry_count; i++)
+    {
+        len = strlen(io_map->entries[i].semantic_name) + 1;
+        memcpy(ptr, io_map->entries[i].semantic_name, len);
+        ptr += len;
+    }
+
+    vkd3d_spirv_disk_cache_store(&cache->disk, key->hash_lo, data, size);
+}
+
+static bool vkd3d_spirv_cache_load_from_disk(struct vkd3d_spirv_cache *cache, const struct vkd3d_spirv_cache_key *key,
+        struct vkd3d_shader_stage_io_map *io_map, struct vkd3d_shader_code *spirv_code)
+{
+    struct vkd3d_spirv_disk_payload payload;
+    const uint8_t *data, *io_words;
+    struct vkd3d_shader_stage_io_entry *e;
+    const char *names, *names_end;
+    uint32_t *code, words[4];
+    size_t size, len;
+    size_t i;
+
+    if (!vkd3d_spirv_disk_cache_find(&cache->disk, key->hash_lo, (const void **)&data, &size) ||
+            size < sizeof(payload))
+        return false;
+
+    /* The entry passed its checksum, but other sizes than ours must not be trusted. */
+    memcpy(&payload, data, sizeof(payload));
+    if (!vkd3d_spirv_cache_key_equal(&payload.key, key) || !payload.spirv_word_count ||
+            (uint64_t)sizeof(payload) + payload.varint_size + (uint64_t)payload.io_entry_count * sizeof(words) +
+            payload.io_string_size != size)
+        return false;
+
+    if (!(code = vkd3d_malloc(payload.spirv_word_count * sizeof(uint32_t))))
+        return false;
+    if (!vkd3d_decode_varint(code, payload.spirv_word_count, data + sizeof(payload), payload.varint_size))
+        goto fail;
+
+    /* The key says whether the stage has an output map. */
+    if (io_map)
+    {
+        vkd3d_shader_stage_io_map_free(io_map);
+        io_words = data + sizeof(payload) + payload.varint_size;
+        names = (const char *)io_words + payload.io_entry_count * sizeof(words);
+        names_end = names + payload.io_string_size;
+        for (i = 0; i < payload.io_entry_count; i++)
+        {
+            len = strnlen(names, names_end - names);
+            if (names + len == names_end)
+                goto fail;
+            memcpy(words, io_words + i * sizeof(words), sizeof(words));
+            if (!(e = vkd3d_shader_stage_io_map_append(io_map, names, words[0])))
+                goto fail;
+            e->vk_location = words[1];
+            e->vk_component = words[2];
+            e->vk_flags = words[3];
+            names += len + 1;
+        }
+    }
+
+    spirv_code->code = code;
+    spirv_code->size = payload.spirv_word_count * sizeof(uint32_t);
+    spirv_code->meta = payload.meta;
+    return true;
+
+fail:
+    WARN("Malformed SPIR-V stage archive entry %016"PRIx64", ignoring it.\n", key->hash_lo);
+    if (io_map)
+        vkd3d_shader_stage_io_map_free(io_map);
+    vkd3d_free(code);
+    return false;
+}
+
 static int vkd3d_spirv_cache_compile(struct vkd3d_spirv_cache *cache,
         const struct d3d12_pipeline_state *state,
         const struct vkd3d_shader_code *dxbc,
@@ -3827,6 +3951,7 @@ static int vkd3d_spirv_cache_compile(struct vkd3d_spirv_cache *cache,
         struct vkd3d_shader_code_debug *spirv_code_debug)
 {
     struct vkd3d_spirv_cache_entry *entry, *placeholder;
+    bool use_disk, from_disk, cacheable;
     struct vkd3d_spirv_cache_key key;
     bool waited = false;
     unsigned int bucket;
@@ -3924,12 +4049,25 @@ static int vkd3d_spirv_cache_compile(struct vkd3d_spirv_cache *cache,
     cache->buckets[bucket] = placeholder;
     pthread_mutex_unlock(&cache->mutex);
 
-    ret = vkd3d_shader_compile_dxbc(dxbc, spirv_code, spirv_code_debug,
+    /* Debug entry point names are not persisted. */
+    use_disk = !spirv_code_debug && vkd3d_spirv_disk_cache_is_enabled(&cache->disk);
+    from_disk = use_disk && vkd3d_spirv_cache_load_from_disk(cache, &key,
+            shader_interface->stage_output_map, spirv_code);
+    ret = from_disk ? VKD3D_OK : vkd3d_shader_compile_dxbc(dxbc, spirv_code, spirv_code_debug,
             0, shader_interface, compile_args);
+    cacheable = ret >= 0 && spirv_code->code && spirv_code->size &&
+            !(spirv_code->meta.flags & VKD3D_SHADER_META_FLAG_REPLACED);
+
+    if (cacheable && use_disk && !from_disk)
+        vkd3d_spirv_cache_store_to_disk(cache, &key, spirv_code, shader_interface->stage_output_map);
 
     pthread_mutex_lock(&cache->mutex);
-    if (ret < 0 || !spirv_code->code || !spirv_code->size ||
-            (spirv_code->meta.flags & VKD3D_SHADER_META_FLAG_REPLACED))
+    if (from_disk)
+        cache->disk_hits++;
+    else if (cacheable && use_disk)
+        cache->disk_stores++;
+
+    if (!cacheable)
     {
         vkd3d_spirv_cache_bucket_remove(cache, bucket, placeholder);
         vkd3d_spirv_cache_entry_free(placeholder);

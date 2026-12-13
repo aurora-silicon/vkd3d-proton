@@ -10829,7 +10829,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     if (FAILED(hr = vkd3d_pipeline_library_init_disk_cache(&device->disk_cache, device)))
         goto out_cleanup_descriptor_qa_global_info;
 
-    vkd3d_spirv_cache_init(&device->spirv_cache);
+    vkd3d_spirv_cache_init(&device->spirv_cache, device);
 
     d3d12_device_replace_vtable(device);
 

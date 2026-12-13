@@ -56,6 +56,8 @@ enum vkd3d_serialized_pipeline_stream_entry_type
     VKD3D_SERIALIZED_PIPELINE_STREAM_ENTRY_SPIRV = 0,
     VKD3D_SERIALIZED_PIPELINE_STREAM_ENTRY_DRIVER_CACHE = 1,
     VKD3D_SERIALIZED_PIPELINE_STREAM_ENTRY_PIPELINE = 2,
+    /* Only in SPIR-V stage archives. */
+    VKD3D_SERIALIZED_PIPELINE_STREAM_ENTRY_SPIRV_STAGE = 3,
     VKD3D_SERIALIZED_PIPELINE_STREAM_MAX_INT = 0x7fffffff,
 };
 
@@ -1316,6 +1318,7 @@ STATIC_ASSERT(sizeof(struct vkd3d_serialized_pipeline_toc_entry) == 16);
 
 #define VKD3D_PIPELINE_LIBRARY_VERSION_TOC MAKE_MAGIC('V','K','L',4)
 #define VKD3D_PIPELINE_LIBRARY_VERSION_STREAM MAKE_MAGIC('V','K','S',4)
+#define VKD3D_SPIRV_STAGE_ARCHIVE_VERSION MAKE_MAGIC('V','K','X',1)
 
 struct vkd3d_serialized_pipeline_library_toc
 {
@@ -3572,3 +3575,332 @@ static void *vkd3d_pipeline_library_disk_thread_main(void *userarg)
     return NULL;
 }
 
+/* Both archive files together. Once the read-only archive is over this at startup, it is discarded
+ * and the stage cache starts over, which also drops entries no longer used. */
+#define VKD3D_SPIRV_DISK_CACHE_MAX_BYTES (2ull * 1024 * 1024 * 1024)
+/* Stores queued while the disk thread is still merging or behind. Further stores are dropped. */
+#define VKD3D_SPIRV_DISK_CACHE_MAX_QUEUED_BYTES (256u * 1024 * 1024)
+
+struct vkd3d_spirv_disk_cache_index_entry
+{
+    struct hash_map_entry entry;
+    uint64_t hash;
+    const struct vkd3d_serialized_pipeline_stream_entry *stream_entry;
+};
+
+static uint32_t vkd3d_spirv_disk_cache_index_hash(const void *key)
+{
+    return hash_uint64(*(const uint64_t *)key);
+}
+
+static bool vkd3d_spirv_disk_cache_index_compare(const void *key, const struct hash_map_entry *entry)
+{
+    return *(const uint64_t *)key == ((const struct vkd3d_spirv_disk_cache_index_entry *)entry)->hash;
+}
+
+static void vkd3d_spirv_disk_cache_get_header(struct vkd3d_spirv_disk_cache *cache,
+        struct vkd3d_serialized_pipeline_library_stream *header)
+{
+    const VkPhysicalDeviceProperties *device_properties = &cache->device->device_info.properties2.properties;
+
+    /* SPIR-V depends on the vkd3d-proton (and so dxil-spirv) build and on device state in the interface key.
+     * The per-entry key covers every other compile input. The driver's pipeline cache UUID does not matter. */
+    memset(header, 0, sizeof(*header));
+    header->version = VKD3D_SPIRV_STAGE_ARCHIVE_VERSION;
+    header->vendor_id = device_properties->vendorID;
+    header->device_id = device_properties->deviceID;
+    header->vkd3d_build = vkd3d_build;
+    header->vkd3d_shader_interface_key = cache->device->shader_interface_key;
+}
+
+static bool vkd3d_spirv_disk_cache_header_ok(void *userdata, const void *data, size_t size)
+{
+    struct vkd3d_serialized_pipeline_library_stream header;
+
+    vkd3d_spirv_disk_cache_get_header(userdata, &header);
+    return size >= sizeof(header) && !memcmp(data, &header, sizeof(header));
+}
+
+static void vkd3d_spirv_disk_cache_load(struct vkd3d_spirv_disk_cache *cache)
+{
+    const struct vkd3d_serialized_pipeline_stream_entry *stream_entry;
+    struct vkd3d_spirv_disk_cache_index_entry index_entry;
+    size_t offset, aligned_size;
+    uint64_t begin_ts;
+
+    begin_ts = vkd3d_get_current_time_ns();
+    vkd3d_stream_archive_merge(cache->read_path, cache->write_path,
+            vkd3d_spirv_disk_cache_header_ok, cache, &cache->cancellation_point);
+
+    if (!vkd3d_file_map_read_only(cache->read_path, &cache->mapped_file))
+        return;
+
+    if (!vkd3d_spirv_disk_cache_header_ok(cache, cache->mapped_file.mapped, cache->mapped_file.mapped_size) ||
+            cache->mapped_file.mapped_size > VKD3D_SPIRV_DISK_CACHE_MAX_BYTES)
+    {
+        INFO("Discarding SPIR-V stage archive %s (%zu bytes, stale or over the size bound).\n",
+                cache->read_path, cache->mapped_file.mapped_size);
+        vkd3d_file_unmap(&cache->mapped_file);
+        vkd3d_file_delete(cache->read_path);
+        return;
+    }
+
+    /* Entry checksums are verified when an entry is used, so this only touches the headers. */
+    offset = sizeof(struct vkd3d_serialized_pipeline_library_stream);
+    while (cache->mapped_file.mapped_size - offset >= sizeof(*stream_entry))
+    {
+        stream_entry = void_ptr_offset(cache->mapped_file.mapped, offset);
+        aligned_size = align(stream_entry->size, VKD3D_PIPELINE_BLOB_ALIGN);
+        if (cache->mapped_file.mapped_size - offset - sizeof(*stream_entry) < aligned_size)
+            break;
+
+        index_entry.hash = stream_entry->hash;
+        index_entry.stream_entry = stream_entry;
+        if (stream_entry->type == VKD3D_SERIALIZED_PIPELINE_STREAM_ENTRY_SPIRV_STAGE &&
+                !hash_map_insert(&cache->index, &index_entry.hash, &index_entry.entry))
+            break;
+
+        offset += sizeof(*stream_entry) + aligned_size;
+    }
+
+    cache->archive_bytes = offset;
+    INFO("Loaded SPIR-V stage archive %s: %u entries, %zu bytes, %.3f ms.\n", cache->read_path,
+            cache->index.used_count, offset, 1e-6 * (double)(vkd3d_get_current_time_ns() - begin_ts));
+}
+
+static void vkd3d_spirv_disk_cache_write_item(struct vkd3d_spirv_disk_cache *cache,
+        const struct vkd3d_spirv_disk_cache_item *item)
+{
+    struct vkd3d_serialized_pipeline_library_stream header;
+    struct vkd3d_serialized_pipeline_stream_entry entry;
+    static const uint8_t zero[VKD3D_PIPELINE_BLOB_ALIGN];
+    size_t padding_size;
+
+    padding_size = align(item->size, VKD3D_PIPELINE_BLOB_ALIGN) - item->size;
+    if (cache->archive_bytes + sizeof(entry) + item->size + padding_size > VKD3D_SPIRV_DISK_CACHE_MAX_BYTES)
+        return;
+
+    if (!cache->attempted_write)
+    {
+        cache->attempted_write = true;
+        /* Fails if another process of this application already writes one; it then only reads. */
+        if (!(cache->write_file = vkd3d_file_open_exclusive_write(cache->write_path)))
+        {
+            INFO("Cannot open SPIR-V stage archive %s for writing.\n", cache->write_path);
+            return;
+        }
+
+        vkd3d_spirv_disk_cache_get_header(cache, &header);
+        if (fwrite(&header, sizeof(header), 1, cache->write_file) != 1)
+        {
+            ERR("Failed to write SPIR-V stage archive header.\n");
+            fclose(cache->write_file);
+            cache->write_file = NULL;
+        }
+    }
+
+    if (!cache->write_file)
+        return;
+
+    entry.hash = item->hash;
+    entry.type = VKD3D_SERIALIZED_PIPELINE_STREAM_ENTRY_SPIRV_STAGE;
+    entry.size = item->size;
+    entry.checksum = vkd3d_serialized_pipeline_stream_entry_compute_checksum(item->data, &entry);
+
+    /* A partially written entry fails validation when the archives are merged, and ends the archive there. */
+    if (fwrite(&entry, sizeof(entry), 1, cache->write_file) != 1 ||
+            fwrite(item->data, 1, item->size, cache->write_file) != item->size ||
+            fwrite(zero, 1, padding_size, cache->write_file) != padding_size)
+    {
+        ERR("Failed to write SPIR-V stage archive entry, closing the archive.\n");
+        fclose(cache->write_file);
+        cache->write_file = NULL;
+        return;
+    }
+
+    cache->archive_bytes += sizeof(entry) + item->size + padding_size;
+}
+
+static void *vkd3d_spirv_disk_cache_thread_main(void *userarg)
+{
+    struct vkd3d_spirv_disk_cache_item *items = NULL, *tmp_items;
+    struct vkd3d_spirv_disk_cache *cache = userarg;
+    size_t items_count = 0, items_size = 0, tmp_size, i;
+    bool active = true;
+
+    vkd3d_set_thread_name("vkd3d-spirv$");
+
+    vkd3d_spirv_disk_cache_load(cache);
+    pthread_mutex_lock(&cache->lock);
+    vkd3d_atomic_uint32_store_explicit(&cache->index_ready, 1, vkd3d_memory_order_release);
+    pthread_cond_broadcast(&cache->index_cond);
+    pthread_mutex_unlock(&cache->lock);
+
+    while (active)
+    {
+        pthread_mutex_lock(&cache->lock);
+        while (cache->thread_active && !cache->items_count)
+            pthread_cond_wait(&cache->cond, &cache->lock);
+        active = cache->thread_active;
+
+        /* Swap the queues so stores only wait for this, never for file I/O. */
+        tmp_items = cache->items;
+        cache->items = items;
+        items = tmp_items;
+        tmp_size = cache->items_size;
+        cache->items_size = items_size;
+        items_size = tmp_size;
+        items_count = cache->items_count;
+        cache->items_count = 0;
+        cache->items_bytes = 0;
+        pthread_mutex_unlock(&cache->lock);
+
+        for (i = 0; i < items_count; i++)
+        {
+            vkd3d_spirv_disk_cache_write_item(cache, &items[i]);
+            vkd3d_free(items[i].data);
+        }
+
+        /* Flush every batch: the process may exit without destroying the device. */
+        if (items_count && cache->write_file)
+            fflush(cache->write_file);
+    }
+
+    if (cache->write_file)
+    {
+        fclose(cache->write_file);
+        cache->write_file = NULL;
+    }
+
+    vkd3d_free(items);
+    return NULL;
+}
+
+void vkd3d_spirv_disk_cache_init(struct vkd3d_spirv_disk_cache *cache, struct d3d12_device *device)
+{
+    char env[VKD3D_PATH_MAX];
+
+    memset(cache, 0, sizeof(*cache));
+
+    /* With vkd3d-proton's own disk cache, pipelines already keep their SPIR-V there.
+     * Debugging setups which ignore cached SPIR-V, or replace or dump shaders, must see every compile. */
+    if (!VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_APP_CACHE_ONLY) ||
+            VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_IGNORE_SPIRV) ||
+            vkd3d_get_env_var("VKD3D_SHADER_OVERRIDE", env, sizeof(env)) ||
+            vkd3d_get_env_var("VKD3D_SHADER_DUMP_PATH", env, sizeof(env)))
+        return;
+
+    /* Only in a directory chosen for caches: with application caches there is no default location. */
+    if (!vkd3d_disk_cache_build_path(cache->read_path, ".spirv-stages.cache"))
+        return;
+    snprintf(cache->write_path, sizeof(cache->write_path), "%s.write", cache->read_path);
+
+    hash_map_init(&cache->index, vkd3d_spirv_disk_cache_index_hash, vkd3d_spirv_disk_cache_index_compare,
+            sizeof(struct vkd3d_spirv_disk_cache_index_entry));
+    cache->device = device;
+    cache->thread_active = true;
+
+    if (pthread_mutex_init(&cache->lock, NULL))
+        goto fail;
+    if (pthread_cond_init(&cache->cond, NULL))
+    {
+        pthread_mutex_destroy(&cache->lock);
+        goto fail;
+    }
+    if (pthread_cond_init(&cache->index_cond, NULL))
+    {
+        pthread_cond_destroy(&cache->cond);
+        pthread_mutex_destroy(&cache->lock);
+        goto fail;
+    }
+    if (pthread_create(&cache->thread, NULL, vkd3d_spirv_disk_cache_thread_main, cache))
+    {
+        pthread_cond_destroy(&cache->index_cond);
+        pthread_cond_destroy(&cache->cond);
+        pthread_mutex_destroy(&cache->lock);
+        goto fail;
+    }
+
+    INFO("Using SPIR-V stage archive %s.\n", cache->read_path);
+    return;
+
+fail:
+    ERR("Failed to start SPIR-V stage archive thread.\n");
+    hash_map_free(&cache->index);
+    memset(cache, 0, sizeof(*cache));
+}
+
+void vkd3d_spirv_disk_cache_cleanup(struct vkd3d_spirv_disk_cache *cache)
+{
+    size_t i;
+
+    if (!vkd3d_spirv_disk_cache_is_enabled(cache))
+        return;
+
+    /* Stops a merge in progress; it is picked up again on the next start. */
+    vkd3d_atomic_uint32_store_explicit(&cache->cancellation_point, 1, vkd3d_memory_order_relaxed);
+    pthread_mutex_lock(&cache->lock);
+    cache->thread_active = false;
+    pthread_cond_signal(&cache->cond);
+    pthread_mutex_unlock(&cache->lock);
+    pthread_join(cache->thread, NULL);
+
+    for (i = 0; i < cache->items_count; i++)
+        vkd3d_free(cache->items[i].data);
+    vkd3d_free(cache->items);
+    pthread_cond_destroy(&cache->index_cond);
+    pthread_cond_destroy(&cache->cond);
+    pthread_mutex_destroy(&cache->lock);
+    hash_map_free(&cache->index);
+    vkd3d_file_unmap(&cache->mapped_file);
+    memset(cache, 0, sizeof(*cache));
+}
+
+bool vkd3d_spirv_disk_cache_find(struct vkd3d_spirv_disk_cache *cache, uint64_t hash,
+        const void **data, size_t *size)
+{
+    const struct vkd3d_spirv_disk_cache_index_entry *e;
+
+    /* The index is complete and read-only once published. Until then (merging the previous run's entries),
+     * wait: compiling instead would mostly redo translations the archive holds. */
+    if (!vkd3d_atomic_uint32_load_explicit(&cache->index_ready, vkd3d_memory_order_acquire))
+    {
+        pthread_mutex_lock(&cache->lock);
+        while (!vkd3d_atomic_uint32_load_explicit(&cache->index_ready, vkd3d_memory_order_acquire))
+            pthread_cond_wait(&cache->index_cond, &cache->lock);
+        pthread_mutex_unlock(&cache->lock);
+    }
+
+    if (!(e = (const struct vkd3d_spirv_disk_cache_index_entry *)hash_map_find(&cache->index, &hash)))
+        return false;
+
+    if (!vkd3d_serialized_pipeline_stream_entry_validate(e->stream_entry->data, e->stream_entry))
+    {
+        WARN("Corrupt SPIR-V stage archive entry %016"PRIx64", ignoring it.\n", hash);
+        return false;
+    }
+
+    *data = e->stream_entry->data;
+    *size = e->stream_entry->size;
+    return true;
+}
+
+void vkd3d_spirv_disk_cache_store(struct vkd3d_spirv_disk_cache *cache, uint64_t hash, void *data, size_t size)
+{
+    struct vkd3d_spirv_disk_cache_item *item;
+
+    pthread_mutex_lock(&cache->lock);
+    if (cache->thread_active && cache->items_bytes + size <= VKD3D_SPIRV_DISK_CACHE_MAX_QUEUED_BYTES &&
+            vkd3d_array_reserve((void **)&cache->items, &cache->items_size, cache->items_count + 1, sizeof(*item)))
+    {
+        item = &cache->items[cache->items_count++];
+        item->hash = hash;
+        item->data = data;
+        item->size = size;
+        cache->items_bytes += size;
+        data = NULL;
+        pthread_cond_signal(&cache->cond);
+    }
+    pthread_mutex_unlock(&cache->lock);
+    vkd3d_free(data);
+}
