@@ -2566,6 +2566,10 @@ typedef ID3D12PipelineLibrary1 d3d12_pipeline_library_iface;
 
 struct vkd3d_spirv_cache_entry;
 
+size_t vkd3d_compute_size_varint(const uint32_t *words, size_t word_count);
+uint8_t *vkd3d_encode_varint(uint8_t *buffer, const uint32_t *words, size_t word_count);
+bool vkd3d_decode_varint(uint32_t *words, size_t words_size, const uint8_t *buffer, size_t buffer_size);
+
 #define VKD3D_SPIRV_CACHE_BUCKET_COUNT 4096u
 #define VKD3D_SPIRV_CACHE_MAX_BYTES (512u * 1024u * 1024u)
 

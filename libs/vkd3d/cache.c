@@ -77,7 +77,7 @@ enum vkd3d_serialized_pipeline_stream_entry_type
 #define VKD3D_PIPELINE_BLOB_ALIGN 8
 #define VKD3D_PIPELINE_BLOB_CHUNK_ALIGN 8
 
-static size_t vkd3d_compute_size_varint(const uint32_t *words, size_t word_count)
+size_t vkd3d_compute_size_varint(const uint32_t *words, size_t word_count)
 {
     size_t size = 0;
     uint32_t w;
@@ -100,7 +100,7 @@ static size_t vkd3d_compute_size_varint(const uint32_t *words, size_t word_count
     return size;
 }
 
-static uint8_t *vkd3d_encode_varint(uint8_t *buffer, const uint32_t *words, size_t word_count)
+uint8_t *vkd3d_encode_varint(uint8_t *buffer, const uint32_t *words, size_t word_count)
 {
     uint32_t w;
     size_t i;
@@ -140,7 +140,7 @@ static uint8_t *vkd3d_encode_varint(uint8_t *buffer, const uint32_t *words, size
     return buffer;
 }
 
-static bool vkd3d_decode_varint(uint32_t *words, size_t words_size, const uint8_t *buffer, size_t buffer_size)
+bool vkd3d_decode_varint(uint32_t *words, size_t words_size, const uint8_t *buffer, size_t buffer_size)
 {
     size_t offset = 0;
     uint32_t shift;
@@ -2937,8 +2937,11 @@ static bool disk_cache_entry_compare_cb(const void *key, const struct hash_map_e
     return new_key->hash == old_key->hash && new_key->type == old_key->type;
 }
 
-static void vkd3d_pipeline_library_disk_cache_merge(struct vkd3d_pipeline_library_disk_cache *cache,
-        const char *read_path, const char *write_path)
+typedef bool (*vkd3d_stream_archive_header_ok_func)(void *userdata, const void *header, size_t size);
+
+/* Appends the valid entries of the write-only archive to the read-only one, see the comments below. */
+static void vkd3d_stream_archive_merge(const char *read_path, const char *write_path,
+        vkd3d_stream_archive_header_ok_func header_ok, void *userdata, uint32_t *cancellation_point)
 {
     const struct vkd3d_serialized_pipeline_library_stream *write_cache_header;
     const struct vkd3d_serialized_pipeline_stream_entry *write_entries;
@@ -2956,7 +2959,6 @@ static void vkd3d_pipeline_library_disk_cache_merge(struct vkd3d_pipeline_librar
     size_t aligned_size;
     FILE *merge_file;
     int64_t off;
-    HRESULT hr;
 
     memset(&mapped_write_cache, 0, sizeof(mapped_write_cache));
     snprintf(merge_path, sizeof(merge_path), "%s.merge", read_path);
@@ -2979,10 +2981,9 @@ static void vkd3d_pipeline_library_disk_cache_merge(struct vkd3d_pipeline_librar
     }
 
     /* If the write cache is out of date, just nuke it and move on. Nothing to do. */
-    if (FAILED(hr = d3d12_pipeline_library_validate_stream_format_header(cache->library,
-            cache->library->device, mapped_write_cache.mapped, mapped_write_cache.mapped_size)))
+    if (!header_ok(userdata, mapped_write_cache.mapped, mapped_write_cache.mapped_size))
     {
-        INFO("Write cache is invalid (hr #%x), nuking it.\n", (int)hr);
+        INFO("Write cache is invalid, nuking it.\n");
         goto out;
     }
 
@@ -3013,8 +3014,7 @@ static void vkd3d_pipeline_library_disk_cache_merge(struct vkd3d_pipeline_librar
          * and then append the write-only portion. */
 
         if (fread(&header, sizeof(header), 1, merge_file) != 1 ||
-                FAILED(hr = d3d12_pipeline_library_validate_stream_format_header(cache->library,
-                        cache->library->device, &header, sizeof(header))))
+                !header_ok(userdata, &header, sizeof(header)))
         {
             INFO("Read-only cache is out of date, discarding it.\n");
             /* Just promote the write cache to read cache and call it a day. */
@@ -3034,7 +3034,7 @@ static void vkd3d_pipeline_library_disk_cache_merge(struct vkd3d_pipeline_librar
             while (fread(&stream_entry, sizeof(stream_entry), 1, merge_file) == 1)
             {
                 /* Don't want to throw away the disk caches here. Try again next time. */
-                if (vkd3d_atomic_uint32_load_explicit(&cache->library->stream_archive_cancellation_point,
+                if (vkd3d_atomic_uint32_load_explicit(cancellation_point,
                         vkd3d_memory_order_relaxed))
                 {
                     INFO("Device teardown request received, stopping parse early.\n");
@@ -3083,7 +3083,7 @@ static void vkd3d_pipeline_library_disk_cache_merge(struct vkd3d_pipeline_librar
                 while (write_cache_size >= sizeof(*write_entries))
                 {
                     /* Don't want to throw away the disk caches here. Try again next time. */
-                    if (vkd3d_atomic_uint32_load_explicit(&cache->library->stream_archive_cancellation_point,
+                    if (vkd3d_atomic_uint32_load_explicit(cancellation_point,
                             vkd3d_memory_order_relaxed))
                     {
                         INFO("Device teardown request received, stopping parse early.\n");
@@ -3160,6 +3160,12 @@ out_cancellation:
     vkd3d_free(tmp_buffer);
 }
 
+static bool vkd3d_pipeline_library_disk_cache_header_ok(void *userdata, const void *header, size_t size)
+{
+    struct d3d12_pipeline_library *library = userdata;
+    return SUCCEEDED(d3d12_pipeline_library_validate_stream_format_header(library, library->device, header, size));
+}
+
 static void vkd3d_pipeline_library_disk_cache_initial_setup(struct vkd3d_pipeline_library_disk_cache *cache)
 {
     uint64_t begin_ts;
@@ -3170,7 +3176,9 @@ static void vkd3d_pipeline_library_disk_cache_initial_setup(struct vkd3d_pipelin
 
     /* Fairly complex operation. Ideally, Steam handles this.
      * After this operation, only read_path should remain, and write_path (and temporary merge path) is deleted. */
-    vkd3d_pipeline_library_disk_cache_merge(cache, cache->read_path, cache->write_path);
+    vkd3d_stream_archive_merge(cache->read_path, cache->write_path,
+            vkd3d_pipeline_library_disk_cache_header_ok, cache->library,
+            &cache->library->stream_archive_cancellation_point);
 
     end_ts = vkd3d_get_current_time_ns();
 
@@ -3207,8 +3215,9 @@ static void vkd3d_pipeline_library_disk_cache_initial_setup(struct vkd3d_pipelin
     cache->library->disk_cache_listener = cache;
 }
 
-HRESULT vkd3d_pipeline_library_init_disk_cache(struct vkd3d_pipeline_library_disk_cache *cache,
-        struct d3d12_device *device)
+/* Builds the path of a cache file named vkd3d-proton[.<app>]<suffix> in VKD3D_SHADER_CACHE_PATH,
+ * or in the working directory if that is unset. Returns whether the directory was given explicitly. */
+static bool vkd3d_disk_cache_build_path(char out_path[VKD3D_PATH_MAX], const char *suffix)
 {
     const char *app_name_str = NULL;
     char path_buf[VKD3D_PATH_MAX];
@@ -3216,19 +3225,11 @@ HRESULT vkd3d_pipeline_library_init_disk_cache(struct vkd3d_pipeline_library_dis
     VKD3D_UNUSED size_t i, n;
     const char *separator;
     const char *path;
-    uint32_t flags;
-    HRESULT hr;
-    int rc;
-
-    memset(cache, 0, sizeof(*cache));
-
-    if (VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_APP_CACHE_ONLY))
-        return S_OK;
 
     /* Match DXVK style here. The environment variable is a directory.
      * If not set, it is in current working directory. */
     vkd3d_get_env_var("VKD3D_SHADER_CACHE_PATH", path_buf, sizeof(path_buf));
-    path = *path_buf != '\0' ? path_buf : NULL;
+    path = *path_buf != '\0' && strcmp(path_buf, "0") != 0 ? path_buf : NULL;
 
     if (path)
     {
@@ -3251,32 +3252,49 @@ HRESULT vkd3d_pipeline_library_init_disk_cache(struct vkd3d_pipeline_library_dis
      * Normally Wine accepts Unix style paths, but not here for whatever reason. */
 
     if (path && path[0] == '/')
-        snprintf(cache->read_path, sizeof(cache->read_path), "Z:\\%s%svkd3d-proton", path + 1, separator);
+        snprintf(out_path, VKD3D_PATH_MAX, "Z:\\%s%svkd3d-proton", path + 1, separator);
     else if (path)
-        snprintf(cache->read_path, sizeof(cache->read_path), "%s%svkd3d-proton", path, separator);
+        snprintf(out_path, VKD3D_PATH_MAX, "%s%svkd3d-proton", path, separator);
     else
-        strcpy(cache->read_path, "vkd3d-proton");
+        strcpy(out_path, "vkd3d-proton");
 
-    for (i = 0, n = strlen(cache->read_path); i < n; i++)
-        if (cache->read_path[i] == '/')
-            cache->read_path[i] = '\\';
+    for (i = 0, n = strlen(out_path); i < n; i++)
+        if (out_path[i] == '/')
+            out_path[i] = '\\';
 #else
     if (path)
-        snprintf(cache->read_path, sizeof(cache->read_path), "%s%svkd3d-proton", path, separator);
+        snprintf(out_path, VKD3D_PATH_MAX, "%s%svkd3d-proton", path, separator);
     else
-        strcpy(cache->read_path, "vkd3d-proton");
+        strcpy(out_path, "vkd3d-proton");
 #endif
 
     if (app_name_str)
     {
-        vkd3d_strlcat(cache->read_path, sizeof(cache->read_path), ".");
-        vkd3d_strlcat(cache->read_path, sizeof(cache->read_path), app_name_str);
+        vkd3d_strlcat(out_path, VKD3D_PATH_MAX, ".");
+        vkd3d_strlcat(out_path, VKD3D_PATH_MAX, app_name_str);
     }
-    vkd3d_strlcat(cache->read_path, sizeof(cache->read_path), ".cache");
+    vkd3d_strlcat(out_path, VKD3D_PATH_MAX, suffix);
 
 #ifdef _WIN32
-    INFO("Remapping VKD3D_SHADER_CACHE to: %s.\n", cache->read_path);
+    INFO("Remapping VKD3D_SHADER_CACHE to: %s.\n", out_path);
 #endif
+
+    return path != NULL;
+}
+
+HRESULT vkd3d_pipeline_library_init_disk_cache(struct vkd3d_pipeline_library_disk_cache *cache,
+        struct d3d12_device *device)
+{
+    uint32_t flags;
+    HRESULT hr;
+    int rc;
+
+    memset(cache, 0, sizeof(*cache));
+
+    if (VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_APP_CACHE_ONLY))
+        return S_OK;
+
+    vkd3d_disk_cache_build_path(cache->read_path, ".cache");
 
     INFO("Attempting to load disk cache from: %s.\n", cache->read_path);
 
@@ -3553,3 +3571,4 @@ static void *vkd3d_pipeline_library_disk_thread_main(void *userarg)
     vkd3d_free(tmp_items);
     return NULL;
 }
+
