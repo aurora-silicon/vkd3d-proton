@@ -3645,6 +3645,42 @@ static void vkd3d_spirv_cache_compute_key(const struct d3d12_pipeline_state *sta
     for (i = 0; i < compile_args->output_swizzle_count; i++)
         vkd3d_spirv_hasher_u32(&h, compile_args->output_swizzles[i]);
 
+    /* Constant for a device, but hashed so that keys persisted on disk cover every compile input.
+     * Global state (vkd3d-shader quirk table, DXIL_SPIRV_CONFIG) is in the archive header. */
+    {
+        const uint32_t device_words[9] = {
+            shader_interface->min_ssbo_alignment,
+            shader_interface->descriptor_size_cbv_srv_uav,
+            shader_interface->descriptor_size_sampler,
+            shader_interface->raw_uav_counter_offset,
+            compile_args->min_subgroup_size,
+            compile_args->max_subgroup_size,
+            compile_args->promote_wave_size_heuristics ? 1u : 0u,
+            (uint32_t)compile_args->driver_id,
+            compile_args->driver_version,
+        };
+        vkd3d_spirv_hasher_update(&h, device_words, sizeof(device_words));
+    }
+
+    vkd3d_spirv_hasher_u32(&h, compile_args->target_extension_count);
+    for (i = 0; i < compile_args->target_extension_count; i++)
+        vkd3d_spirv_hasher_u32(&h, compile_args->target_extensions[i]);
+
+    vkd3d_spirv_hasher_u32(&h, compile_args->quirks ? 1u : 0u);
+    if (compile_args->quirks)
+    {
+        const struct vkd3d_shader_quirk_info *quirks = compile_args->quirks;
+        vkd3d_spirv_hasher_u64(&h, quirks->default_quirks);
+        vkd3d_spirv_hasher_u64(&h, quirks->global_quirks);
+        vkd3d_spirv_hasher_u32(&h, quirks->num_entry_points);
+        for (i = 0; i < quirks->num_entry_points; i++)
+        {
+            vkd3d_spirv_hasher_u64(&h, quirks->entry_points[i].shader_hash);
+            vkd3d_spirv_hasher_u64(&h, quirks->entry_points[i].quirks);
+            vkd3d_spirv_hasher_str(&h, quirks->entry_points[i].entry);
+        }
+    }
+
     vkd3d_spirv_hasher_finish(&h, &key->hash_lo, &key->hash_hi);
     key->dxbc_size = dxbc->size;
     key->stage = shader_interface->stage;
