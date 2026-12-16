@@ -10653,7 +10653,7 @@ static void d3d12_command_list_check_and_resolve_pending_transfer_image_write(st
 {
     if (d3d12_command_list_check_pending_transfer_image_write(list, vk_image, subresource_index, offset, extent))
     {
-        d3d12_command_list_debug_mark_label(list, "Transfer WAW (image)", 0.8f, 1.0f, 0.8f, 1.0f);
+        d3d12_command_list_debug_mark_label(list, "Transfer WAW/RAW (image)", 0.8f, 1.0f, 0.8f, 1.0f);
         d3d12_command_list_merge_copy_tracking(list, barriers);
     }
 }
@@ -10716,17 +10716,20 @@ static void d3d12_command_list_before_copy_texture_region(struct d3d12_command_l
                 dst_resource->res.vk_image, info->dst.SubresourceIndex,
                 info->copy.image.dstOffset, info->copy.image.extent);
 
-        /* If we did COPY_DEST -> RESOURCE barrier and elided it,
-         * it's possible the game might have relied on COPY_SOURCE being valid to use anyway.
-         * In most cases, it would "just work", but if we skip the barrier entirely, bad things happen
-         * in multiple games sharing the War Thunder engine.
-         * If we're in this limbo state, check hazards for source images as well to catch it. */
-        if (list->transfer_batch.read_after_write_hazard_stages)
-        {
-            d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, batch,
-                    src_resource->res.vk_image, info->src.SubresourceIndex,
-                    info->copy.image.srcOffset, info->copy.image.extent);
-        }
+        /* Apps may read a copy destination as COPY_SOURCE without a COPY_DEST -> COPY_SOURCE barrier,
+         * e.g. after an elided COPY_DEST -> RESOURCE barrier (War Thunder engine), or through COMMON promotion.
+         * Vulkan does not order the two copies, so resolve RAW hazards on the source too.
+         * Transfer barriers drop the tracking, so this only triggers when such a barrier is missing. */
+        d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, batch,
+                src_resource->res.vk_image, info->src.SubresourceIndex,
+                info->copy.image.srcOffset, info->copy.image.extent);
+    }
+    else if (info->batch_type == VKD3D_BATCH_TYPE_COPY_IMAGE_TO_BUFFER)
+    {
+        /* RAW hazard on the source, see above. */
+        d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, batch,
+                src_resource->res.vk_image, info->src.SubresourceIndex,
+                info->copy.buffer_image.imageOffset, info->copy.buffer_image.imageExtent);
     }
 
     if (info->batch_type == VKD3D_BATCH_TYPE_COPY_IMAGE_TO_BUFFER)
@@ -11210,8 +11213,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
                                 other_info->copy.image.dstOffset,
                                 other_info->copy.image.extent);
 
-                    /* See rationale in d3d12_command_list_before_copy_texture_region. */
-                    if (!alias && list->transfer_batch.read_after_write_hazard_stages)
+                    /* RAW hazard, see d3d12_command_list_before_copy_texture_region. */
+                    if (!alias)
                     {
                         alias = vk_image_copy_subresource_overlaps(
                                     copy_info.src.pResource, &copy_info.copy.image.srcSubresource,
@@ -11395,12 +11398,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
                     d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &barriers,
                             dst_resource->res.vk_image, UINT32_MAX, offset, extent);
 
-                    /* See rationale in d3d12_command_list_before_copy_texture_region. */
-                    if (list->transfer_batch.read_after_write_hazard_stages)
-                    {
-                        d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &barriers,
-                                src_resource->res.vk_image, UINT32_MAX, offset, extent);
-                    }
+                    /* RAW hazard, see d3d12_command_list_before_copy_texture_region. */
+                    d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &barriers,
+                            src_resource->res.vk_image, UINT32_MAX, offset, extent);
                 }
 
                 d3d12_command_list_copy_image_transition_images(list, &barriers, dst_resource, dst_resource->format,
@@ -11616,7 +11616,8 @@ static void d3d12_command_list_end_transfer_batch(struct d3d12_command_list *lis
                  * or all resources should have proper barriers. */
                 d3d12_command_list_barrier_batch_add_global_transition(list, &barriers,
                         list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                        list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                        list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT,
+                        VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 d3d12_command_list_debug_mark_label(list, "Transfer WAW (lost tracking)", 0.8f, 1.0f, 0.8f, 1.0f);
                 d3d12_command_list_reset_transfer_waw_tracking(list);
             }
@@ -13837,7 +13838,7 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
      * we should just resolve that while we're at it. */
     d3d12_command_list_barrier_batch_add_global_transition(list, batch,
             list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
     if (list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_COPY_BIT)
     {

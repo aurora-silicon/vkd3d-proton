@@ -184,6 +184,7 @@ decl_test(test_instance_id_dxil);
 decl_test(test_vertex_id_dxbc);
 decl_test(test_vertex_id_dxil);
 decl_test(test_copy_texture);
+decl_test(test_copy_texture_common_raw_hazard);
 decl_test(test_copy_texture_ds_edge_cases);
 decl_test(test_copy_texture_buffer);
 decl_test(test_copy_texture_bc_rgba);
