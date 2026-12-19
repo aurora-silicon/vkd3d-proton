@@ -6510,6 +6510,77 @@ void test_suballocate_va_alignment(void)
     destroy_test_context(&context);
 }
 
+void test_residency_priority(void)
+{
+    D3D12_RESIDENCY_PRIORITY priorities[3];
+    ID3D12DescriptorHeap *desc_heap;
+    struct test_context_desc desc;
+    ID3D12Pageable *objects[3];
+    struct test_context context;
+    D3D12_HEAP_DESC heap_desc;
+    ID3D12Resource *resource;
+    ID3D12Device1 *device1;
+    ID3D12Heap *heap;
+    unsigned int i;
+    HRESULT hr;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_pipeline = true;
+    desc.no_render_target = true;
+    desc.no_root_signature = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    hr = ID3D12Device_QueryInterface(context.device, &IID_ID3D12Device1, (void **)&device1);
+    if (FAILED(hr))
+    {
+        skip("ID3D12Device1 not supported.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    resource = create_default_buffer(context.device, 64 * 1024,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+
+    memset(&heap_desc, 0, sizeof(heap_desc));
+    heap_desc.SizeInBytes = 64 * 1024;
+    heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    hr = ID3D12Device_CreateHeap(context.device, &heap_desc, &IID_ID3D12Heap, (void **)&heap);
+    ok(hr == S_OK, "Failed to create heap, hr %#x.\n", (int)hr);
+
+    desc_heap = create_cpu_descriptor_heap(context.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16);
+
+    objects[0] = (ID3D12Pageable *)resource;
+    objects[1] = (ID3D12Pageable *)heap;
+    objects[2] = (ID3D12Pageable *)desc_heap;
+    priorities[0] = D3D12_RESIDENCY_PRIORITY_HIGH;
+    priorities[1] = D3D12_RESIDENCY_PRIORITY_NORMAL;
+    priorities[2] = D3D12_RESIDENCY_PRIORITY_LOW;
+
+    for (i = 0; i < 64; i++)
+    {
+        hr = ID3D12Device1_SetResidencyPriority(device1, ARRAY_SIZE(objects), objects, priorities);
+        ok(hr == S_OK, "SetResidencyPriority failed at iter %u, hr %#x.\n", i, (int)hr);
+
+        hr = ID3D12Device_Evict(context.device, ARRAY_SIZE(objects), objects);
+        ok(hr == S_OK, "Evict failed at iter %u, hr %#x.\n", i, (int)hr);
+
+        hr = ID3D12Device_MakeResident(context.device, ARRAY_SIZE(objects), objects);
+        ok(hr == S_OK, "MakeResident failed at iter %u, hr %#x.\n", i, (int)hr);
+    }
+
+    ok(get_refcount(resource) == 1, "Unexpected resource refcount %u.\n", get_refcount(resource));
+    ok(get_refcount(heap) == 1, "Unexpected heap refcount %u.\n", get_refcount(heap));
+    ok(get_refcount(desc_heap) == 1, "Unexpected descriptor heap refcount %u.\n", get_refcount(desc_heap));
+
+    ID3D12DescriptorHeap_Release(desc_heap);
+    ID3D12Heap_Release(heap);
+    ID3D12Resource_Release(resource);
+    ID3D12Device1_Release(device1);
+    destroy_test_context(&context);
+}
+
 struct lazy_heap_placed_thread_data
 {
     ID3D12Device *device;

@@ -1110,6 +1110,15 @@ static inline struct d3d12_heap *impl_from_ID3D12Heap(ID3D12Heap *iface)
     return impl_from_ID3D12Heap1((ID3D12Heap1 *)iface);
 }
 
+/* NULL when the pageable object is not a heap of ours. */
+static inline struct d3d12_heap *unsafe_impl_from_ID3D12Pageable_heap(ID3D12Pageable *iface)
+{
+    extern CONST_VTBL struct ID3D12Heap1Vtbl d3d12_heap_vtbl;
+    if (!iface || iface->lpVtbl != (const void *)&d3d12_heap_vtbl)
+        return NULL;
+    return impl_from_ID3D12Heap((ID3D12Heap *)iface);
+}
+
 enum vkd3d_resource_flag
 {
     VKD3D_RESOURCE_COMMITTED              = (1u << 0),
@@ -1333,6 +1342,15 @@ static inline struct d3d12_resource *impl_from_ID3D12Resource2(ID3D12Resource2 *
 static inline struct d3d12_resource *impl_from_ID3D12Resource(ID3D12Resource *iface)
 {
     return impl_from_ID3D12Resource2((ID3D12Resource2 *)iface);
+}
+
+/* NULL when the pageable object is not a resource of ours. */
+static inline struct d3d12_resource *unsafe_impl_from_ID3D12Pageable_resource(ID3D12Pageable *iface)
+{
+    extern CONST_VTBL struct ID3D12Resource2Vtbl d3d12_resource_vtbl;
+    if (!iface || iface->lpVtbl != (const void *)&d3d12_resource_vtbl)
+        return NULL;
+    return impl_from_ID3D12Resource((ID3D12Resource *)iface);
 }
 
 HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,

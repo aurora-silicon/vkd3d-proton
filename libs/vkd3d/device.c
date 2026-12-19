@@ -7146,13 +7146,11 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
         {
             VkDeviceMemory memory = VK_NULL_HANDLE;
             D3D12_RESIDENCY_PRIORITY priority;
-            ID3D12Resource *resource_iface;
-            ID3D12Heap *heap_iface;
+            struct d3d12_resource *resource_object;
+            struct d3d12_heap *heap_object;
 
-            if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Heap, (void**)&heap_iface)))
+            if ((heap_object = unsafe_impl_from_ID3D12Pageable_heap(objects[i])))
             {
-                struct d3d12_heap *heap_object = impl_from_ID3D12Heap(heap_iface);
-
                 if (heap_object->priority.allows_dynamic_residency)
                 {
                     memory = heap_object->allocation.device_allocation.vk_memory;
@@ -7161,13 +7159,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
                     heap_object->priority.residency_count++;
                     spinlock_release(&heap_object->priority.spinlock);
                 }
-
-                ID3D12Heap_Release(heap_iface);
             }
-            else if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Resource, (void**)&resource_iface)))
+            else if ((resource_object = unsafe_impl_from_ID3D12Pageable_resource(objects[i])))
             {
-                struct d3d12_resource *resource_object = impl_from_ID3D12Resource(resource_iface);
-
                 if (resource_object->priority.allows_dynamic_residency)
                 {
                     memory = resource_object->mem.device_allocation.vk_memory;
@@ -7176,8 +7170,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
                     resource_object->priority.residency_count++;
                     spinlock_release(&resource_object->priority.spinlock);
                 }
-
-                ID3D12Resource_Release(resource_iface);
             }
 
             if (memory)
@@ -7222,14 +7214,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
         for (i = 0; i < object_count; i++)
         {
             VkDeviceMemory memory = VK_NULL_HANDLE;
-            ID3D12Resource *resource_iface;
+            struct d3d12_resource *resource_object;
             bool now_evicted = false;
-            ID3D12Heap *heap_iface;
+            struct d3d12_heap *heap_object;
 
-            if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Heap, (void**)&heap_iface)))
+            if ((heap_object = unsafe_impl_from_ID3D12Pageable_heap(objects[i])))
             {
-                struct d3d12_heap *heap_object = impl_from_ID3D12Heap(heap_iface);
-
                 if (heap_object->priority.allows_dynamic_residency)
                 {
                     memory = heap_object->allocation.device_allocation.vk_memory;
@@ -7237,13 +7227,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
                     now_evicted = (0 == --heap_object->priority.residency_count);
                     spinlock_release(&heap_object->priority.spinlock);
                 }
-
-                ID3D12Heap_Release(heap_iface);
             }
-            else if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Resource, (void**)&resource_iface)))
+            else if ((resource_object = unsafe_impl_from_ID3D12Pageable_resource(objects[i])))
             {
-                struct d3d12_resource *resource_object = impl_from_ID3D12Resource(resource_iface);
-
                 if (resource_object->priority.allows_dynamic_residency)
                 {
                     memory = resource_object->mem.device_allocation.vk_memory;
@@ -7251,8 +7237,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
                     now_evicted = (0 == --resource_object->priority.residency_count);
                     spinlock_release(&resource_object->priority.spinlock);
                 }
-
-                ID3D12Resource_Release(resource_iface);
             }
 
             if (memory && now_evicted)
@@ -7571,13 +7555,11 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetResidencyPriority(d3d12_device_
         {
             D3D12_RESIDENCY_PRIORITY priority = priorities[i];
             VkDeviceMemory memory = VK_NULL_HANDLE;
-            ID3D12Resource *resource_iface;
-            ID3D12Heap *heap_iface;
+            struct d3d12_resource *resource_object;
+            struct d3d12_heap *heap_object;
 
-            if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Heap, (void**)&heap_iface)))
+            if ((heap_object = unsafe_impl_from_ID3D12Pageable_heap(objects[i])))
             {
-                struct d3d12_heap *heap_object = impl_from_ID3D12Heap(heap_iface);
-
                 if (heap_object->priority.allows_dynamic_residency)
                 {
                     spinlock_acquire(&heap_object->priority.spinlock);
@@ -7588,13 +7570,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetResidencyPriority(d3d12_device_
                     }
                     spinlock_release(&heap_object->priority.spinlock);
                 }
-
-                ID3D12Heap_Release(heap_iface);
             }
-            else if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Resource, (void**)&resource_iface)))
+            else if ((resource_object = unsafe_impl_from_ID3D12Pageable_resource(objects[i])))
             {
-                struct d3d12_resource *resource_object = impl_from_ID3D12Resource(resource_iface);
-
                 if (resource_object->priority.allows_dynamic_residency)
                 {
                     spinlock_acquire(&resource_object->priority.spinlock);
@@ -7605,8 +7583,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetResidencyPriority(d3d12_device_
                     }
                     spinlock_release(&resource_object->priority.spinlock);
                 }
-
-                ID3D12Resource_Release(resource_iface);
             }
 
             if (memory)
