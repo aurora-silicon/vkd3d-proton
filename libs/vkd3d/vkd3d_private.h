@@ -3032,6 +3032,15 @@ struct vkd3d_rendering_info
     bool keep_resolves_and_discards;
 };
 
+struct vkd3d_render_pass_key
+{
+    uint64_t geometry_key;
+    VkImageView color_views[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    VkImageView depth_view;
+    VkImageView stencil_view;
+    uint8_t color_count;
+};
+
 /* ID3D12CommandListExt */
 typedef ID3D12GraphicsCommandListExt2 d3d12_command_list_vkd3d_ext_iface;
 
@@ -3523,13 +3532,16 @@ struct d3d12_command_list
     struct vkd3d_rendering_info rendering_info;
 
     /* Render pass continuation across command lists (Borealis policy, see
-     * d3d12_command_queue_execute()): the attachments of the list's first and
-     * last render pass instance, whether the first loads its attachments and
-     * only commands without cost (resource barriers, WriteBufferImmediate,
-     * state) came before it, and whether the list ended inside the last. */
-    uint64_t rp_first_key;
-    uint64_t rp_last_key;
+     * d3d12_command_queue_execute()): the geometry and attachments of the
+     * list's first and last render pass instance, whether the first preserves
+     * its attachments (LOAD or NONE) and only commands without cost (resource
+     * barriers, WriteBufferImmediate, state) came before it, whether the list
+     * has a single render pass instance, and whether the list ended inside the
+     * last. */
+    struct vkd3d_render_pass_key rp_first_key;
+    struct vkd3d_render_pass_key rp_last_key;
     bool rp_seen;
+    bool rp_single;
     bool rp_head_clean;
     bool rp_tail_open;
     struct vkd3d_dynamic_state dynamic_state;

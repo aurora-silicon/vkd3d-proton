@@ -7409,9 +7409,10 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
 
     /* Per recording, not per ClearState: the list's first render pass
      * instance stays its first. */
-    list->rp_first_key = 0;
-    list->rp_last_key = 0;
+    memset(&list->rp_first_key, 0, sizeof(list->rp_first_key));
+    memset(&list->rp_last_key, 0, sizeof(list->rp_last_key));
     list->rp_seen = false;
+    list->rp_single = false;
     list->rp_head_clean = false;
     list->rp_tail_open = false;
 
@@ -9106,15 +9107,18 @@ static void d3d12_command_list_begin_rendering(struct d3d12_command_list *list)
     }
 }
 
-/* The attachments of the render pass instance the list just began, for
- * render pass continuation across command lists (Borealis policy). Only
- * submission grouping depends on it, so a collision or a reused view handle
- * can change where a staggered submission ends, never what executes. */
-static uint64_t d3d12_command_list_render_pass_key(const struct d3d12_command_list *list)
+/* The geometry and attachments of the render pass instance the list just
+ * began, for render pass continuation across command lists (Borealis policy).
+ * Only submission grouping depends on it, so a collision or a reused view
+ * handle can change where a staggered submission ends, never what executes. */
+static void d3d12_command_list_render_pass_key(const struct d3d12_command_list *list,
+        struct vkd3d_render_pass_key *key)
 {
     const VkRenderingInfo *info = &list->rendering_info.info;
     uint64_t h = 1469598103934665603ull;
-    unsigned int i;
+    unsigned int i, color_count;
+
+    memset(key, 0, sizeof(*key));
 
 #define RP_HASH(v) do { h = (h ^ (uint64_t)(v)) * 1099511628211ull; } while (0)
     RP_HASH(info->renderArea.offset.x);
@@ -9123,17 +9127,26 @@ static uint64_t d3d12_command_list_render_pass_key(const struct d3d12_command_li
     RP_HASH(info->renderArea.extent.height);
     RP_HASH(info->layerCount);
     RP_HASH(info->viewMask);
-    RP_HASH(info->colorAttachmentCount);
-    for (i = 0; i < info->colorAttachmentCount; i++)
-        RP_HASH((uintptr_t)info->pColorAttachments[i].imageView);
-    RP_HASH(info->pDepthAttachment ? (uintptr_t)info->pDepthAttachment->imageView : 0);
-    RP_HASH(info->pStencilAttachment ? (uintptr_t)info->pStencilAttachment->imageView : 0);
 #undef RP_HASH
-    return h ? h : 1;
+    key->geometry_key = h ? h : 1;
+
+    color_count = min(info->colorAttachmentCount, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+    key->color_count = color_count;
+    for (i = 0; i < color_count; i++)
+        key->color_views[i] = info->pColorAttachments[i].imageView;
+    key->depth_view = info->pDepthAttachment ? info->pDepthAttachment->imageView : VK_NULL_HANDLE;
+    key->stencil_view = info->pStencilAttachment ? info->pStencilAttachment->imageView : VK_NULL_HANDLE;
 }
 
-/* A render pass instance continues the previous one only if it loads every
- * attachment it binds: one it clears or discards starts from other contents. */
+static bool vkd3d_attachment_load_op_preserves(VkAttachmentLoadOp load_op)
+{
+    return load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+            load_op == VK_ATTACHMENT_LOAD_OP_NONE;
+}
+
+/* A render pass instance continues the previous one only if it preserves
+ * (LOAD or NONE, e.g. read-only depth/stencil) every attachment it binds:
+ * one it clears or discards starts from other contents. */
 static bool d3d12_command_list_render_pass_loads(const struct d3d12_command_list *list)
 {
     const VkRenderingInfo *info = &list->rendering_info.info;
@@ -9142,30 +9155,88 @@ static bool d3d12_command_list_render_pass_loads(const struct d3d12_command_list
     for (i = 0; i < info->colorAttachmentCount; i++)
     {
         if (info->pColorAttachments[i].imageView &&
-                info->pColorAttachments[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD)
+                !vkd3d_attachment_load_op_preserves(info->pColorAttachments[i].loadOp))
             return false;
     }
 
     if (info->pDepthAttachment && info->pDepthAttachment->imageView &&
-            info->pDepthAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD)
+            !vkd3d_attachment_load_op_preserves(info->pDepthAttachment->loadOp))
         return false;
 
     return !(info->pStencilAttachment && info->pStencilAttachment->imageView &&
-            info->pStencilAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD);
+            !vkd3d_attachment_load_op_preserves(info->pStencilAttachment->loadOp));
+}
+
+/* Next continues prev when geometry matches and next's bound attachments are
+ * a non-empty subset of prev's bound attachments (covering exact matches as
+ * well as color/DS subset merges in Borealis hk_render_pack). */
+static bool d3d12_command_list_render_pass_key_continues(
+        const struct vkd3d_render_pass_key *prev,
+        const struct vkd3d_render_pass_key *next)
+{
+    bool has_attachment = false;
+    unsigned int i, j;
+
+    if (!prev->geometry_key || prev->geometry_key != next->geometry_key)
+        return false;
+
+    for (i = 0; i < next->color_count; i++)
+    {
+        VkImageView view = next->color_views[i];
+        bool found = false;
+
+        if (!view)
+            continue;
+
+        has_attachment = true;
+        for (j = 0; j < prev->color_count; j++)
+        {
+            if (prev->color_views[j] == view)
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            return false;
+    }
+
+    if (next->depth_view)
+    {
+        has_attachment = true;
+        if (next->depth_view != prev->depth_view)
+            return false;
+    }
+
+    if (next->stencil_view)
+    {
+        has_attachment = true;
+        if (next->stencil_view != prev->stencil_view)
+            return false;
+    }
+
+    return has_attachment;
 }
 
 static void d3d12_command_list_note_render_pass(struct d3d12_command_list *list)
 {
-    uint64_t key = d3d12_command_list_render_pass_key(list);
+    struct vkd3d_render_pass_key key;
+
+    d3d12_command_list_render_pass_key(list, &key);
 
     if (!list->rp_seen)
     {
         list->rp_seen = true;
+        list->rp_single = true;
         list->rp_first_key = key;
         /* Only commands vkd3d gives no cost (resource barriers,
          * WriteBufferImmediate, state and markers) came before. */
         list->rp_head_clean = list->cmd.iteration_count <= 1 && list->cmd.estimated_cost == 0 &&
                 d3d12_command_list_render_pass_loads(list);
+    }
+    else
+    {
+        list->rp_single = false;
     }
 
     list->rp_last_key = key;
@@ -24400,7 +24471,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
     unsigned int cmd_submit_count;
     bool hazard_query_resets;
     uint32_t *cmd_cost;
-    const struct d3d12_command_list *rp_prev_list = NULL;
+    const struct vkd3d_render_pass_key *rp_active_key = NULL;
     uint32_t rp_prev_entry = UINT32_MAX;
     uint8_t *cmd_continues = NULL;
     unsigned int iter;
@@ -24661,16 +24732,31 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
 
             /* The list's only command buffer begins by continuing the render
              * pass the previous list's only command buffer, right before it,
-             * ended in: same attachments, loaded, with only commands without
-             * cost before. Staggered submission keeps such runs in one
-             * submission so the driver can continue the pass. */
+             * ended in: matching geometry, non-empty subset of attachments,
+             * preserved (LOAD or NONE), with only commands without cost
+             * before. Staggered submission keeps such runs in one submission
+             * so the driver can continue or subset-merge the pass. */
             if (cmd_continues)
             {
-                cmd_continues[cmd_submit_count] = iter == 0 && cmd_list->cmd.iteration_count == 1 &&
-                        rp_prev_list && rp_prev_entry + 1 == cmd_submit_count &&
-                        rp_prev_list->rp_tail_open && cmd_list->rp_head_clean &&
-                        cmd_list->rp_first_key == rp_prev_list->rp_last_key;
-                rp_prev_list = cmd_list->cmd.iteration_count == 1 ? cmd_list : NULL;
+                bool continues = iter == 0 && cmd_list->cmd.iteration_count == 1 &&
+                        rp_active_key && rp_prev_entry + 1 == cmd_submit_count &&
+                        cmd_list->rp_head_clean &&
+                        d3d12_command_list_render_pass_key_continues(rp_active_key, &cmd_list->rp_first_key);
+
+                cmd_continues[cmd_submit_count] = continues;
+
+                if (cmd_list->cmd.iteration_count == 1 && cmd_list->rp_tail_open)
+                {
+                    /* Keep the superset attachment key across a chain of
+                     * single-pass subset continuations so subsequent subsets
+                     * of the same pass also stay in one submission. */
+                    if (!continues || !cmd_list->rp_single)
+                        rp_active_key = &cmd_list->rp_last_key;
+                }
+                else
+                {
+                    rp_active_key = NULL;
+                }
                 rp_prev_entry = cmd_submit_count;
             }
 
