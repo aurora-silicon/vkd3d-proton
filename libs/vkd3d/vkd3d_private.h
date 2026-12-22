@@ -3355,6 +3355,7 @@ struct d3d12_command_list_sequence
     unsigned int active_non_inline_running_queries;
     bool observes_indirect_argument_barrier;
     bool has_post_indirect_barrier_work;
+    bool wrote_host_readable;
 
     struct d3d12_command_list_clear_uav_tracking clear_uav;
 
@@ -3737,6 +3738,7 @@ struct vkd3d_queue
 
     VkCommandPool barrier_pool;
     VkCommandBuffer barrier_command_buffer;
+    VkCommandBuffer host_barrier_command_buffer;
     VkSemaphore submission_timeline;
     uint64_t submission_timeline_count;
 
@@ -3916,6 +3918,21 @@ typedef ID3D12CommandQueueExt d3d12_command_queue_vkd3d_ext_iface;
 /* ID3D12CommandQueue */
 typedef ID3D12CommandQueue d3d12_command_queue_iface;
 
+/* Staggered command chunks that a logical queue keeps in flight under the
+ * Borealis queue policy while graphics and non-graphics queues share its
+ * Vulkan queue: after each staggered submission, the host waits until at
+ * most this many of the queue's chunks are pending. This is a steady-state
+ * throttle per logical queue, not a bound on the shared queue: the history
+ * starts empty and is cleared whenever staggering changes, and several
+ * logical queues submit to the same Vulkan queue. More chunks keep the GPU
+ * fed across the host's wait-and-submit round trip, and how many that takes
+ * depends on the round trip and on a chunk's GPU time. The value is the one
+ * measured on the M5 Max (G17C): in Cyberpunk 2077, GPU idle time per frame
+ * fell from 7.7 ms at depth 2 to 3.6 ms at depth 10, and depth 14 gave no
+ * further gain. Queues that stagger to let a higher-priority queue's work
+ * in keep vkd3d's one chunk. */
+#define VKD3D_BOREALIS_STAGGER_DEPTH 10
+
 struct d3d12_command_queue
 {
     d3d12_command_queue_iface ID3D12CommandQueue_iface;
@@ -3943,7 +3960,10 @@ struct d3d12_command_queue
 
     uint64_t last_submission_timeline_value;
     UINT64 last_submission_time_ns;
+    uint64_t stagger_history[VKD3D_BOREALIS_STAGGER_DEPTH - 1];
+    uint32_t stagger_history_index;
     bool stagger_submissions;
+    bool stagger_yields_to_priority;
 
     struct vkd3d_fence_worker fence_worker;
     struct vkd3d_private_store private_store;
@@ -5942,6 +5962,7 @@ struct d3d12_device
     uint32_t descriptor_heap_gpu_next;
 
     HRESULT removed_reason;
+    uint32_t has_cpu_accessible_gpu_writable_heap;
 
     const struct vkd3d_format *formats;
     const struct vkd3d_format *depth_stencil_formats;
@@ -6078,6 +6099,12 @@ static inline bool is_cpu_accessible_heap(const D3D12_HEAP_PROPERTIES *propertie
                 || properties->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
     }
     return true;
+}
+
+static inline bool is_cpu_accessible_gpu_writable_heap(const D3D12_HEAP_PROPERTIES *properties)
+{
+    return properties->Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
+            (properties->Type == D3D12_HEAP_TYPE_CUSTOM && is_cpu_accessible_heap(properties));
 }
 
 static inline bool is_cpu_accessible_system_memory_heap(const D3D12_HEAP_PROPERTIES *properties)
@@ -7282,6 +7309,7 @@ bool d3d12_device_allow_emulated_barycentrics(struct d3d12_device *device);
 bool vkd3d_application_has_broken_wave128(void);
 bool vkd3d_application_requires_min16_denorms(void);
 bool vkd3d_application_attempts_complex_multiview(void);
+bool d3d12_device_uses_borealis_queue_policy(const struct d3d12_device *device);
 void d3d12_device_init_workarounds(struct d3d12_device *device);
 uint32_t vkd3d_get_instance_application_version(void);
 

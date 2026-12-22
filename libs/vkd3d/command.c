@@ -162,8 +162,13 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
     /* Having a simultaneous use command buffer seems to cause problems. */
     if (!vkd3d_driver_implicitly_syncs_host_readback(device->device_info.vulkan_1_2_properties.driverID))
     {
+        bool split_host_barrier = d3d12_device_uses_borealis_queue_policy(device);
+        VkCommandBuffer barrier_cbs[2];
+
         /* Create a reusable full barrier command buffer. This is used in submissions
-         * to guarantee serialized behavior of Vulkan queues. */
+         * to guarantee serialized behavior of Vulkan queues. On Borealis, keep the
+         * default per-submission barrier GPU-only and record a separate GPU+host
+         * barrier command buffer selected on submissions that write CPU-readable memory. */
         pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         pool_create_info.pNext = NULL;
         pool_create_info.flags = 0;
@@ -178,28 +183,43 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
         allocate_info.pNext = NULL;
         allocate_info.commandPool = object->barrier_pool;
         allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        allocate_info.commandBufferCount = 1;
+        allocate_info.commandBufferCount = split_host_barrier ? 2 : 1;
         if ((vr = VK_CALL(
-                vkAllocateCommandBuffers(device->vk_device, &allocate_info, &object->barrier_command_buffer))))
+                vkAllocateCommandBuffers(device->vk_device, &allocate_info, barrier_cbs))))
         {
             hr = hresult_from_vk_result(vr);
             goto fail_free_command_pool;
         }
+        object->barrier_command_buffer = barrier_cbs[0];
+        if (split_host_barrier)
+            object->host_barrier_command_buffer = barrier_cbs[1];
 
         begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin_info.pNext = NULL;
         /* It's not very meaningful to rebuild this command buffer over and over. */
         begin_info.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
         begin_info.pInheritanceInfo = NULL;
-        VK_CALL(vkBeginCommandBuffer(object->barrier_command_buffer, &begin_info));
+        if ((vr = VK_CALL(vkBeginCommandBuffer(object->barrier_command_buffer, &begin_info))))
+        {
+            hr = hresult_from_vk_result(vr);
+            goto fail_free_command_pool;
+        }
 
-        /* To avoid unnecessary tracking, just emit a host barrier on every submit. */
+        /* Emit a GPU barrier on every submit (plus host visibility when not splitting). */
         memset(&memory_barrier, 0, sizeof(memory_barrier));
         memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
         memory_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         memory_barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-        memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
-        memory_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT;
+        if (split_host_barrier)
+        {
+            memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            memory_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+        }
+        else
+        {
+            memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+            memory_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT;
+        }
 
         memset(&dep_info, 0, sizeof(dep_info));
         dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -207,7 +227,28 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
         dep_info.pMemoryBarriers = &memory_barrier;
 
         VK_CALL(vkCmdPipelineBarrier2(object->barrier_command_buffer, &dep_info));
-        VK_CALL(vkEndCommandBuffer(object->barrier_command_buffer));
+        if ((vr = VK_CALL(vkEndCommandBuffer(object->barrier_command_buffer))))
+        {
+            hr = hresult_from_vk_result(vr);
+            goto fail_free_command_pool;
+        }
+
+        if (split_host_barrier)
+        {
+            if ((vr = VK_CALL(vkBeginCommandBuffer(object->host_barrier_command_buffer, &begin_info))))
+            {
+                hr = hresult_from_vk_result(vr);
+                goto fail_free_command_pool;
+            }
+            memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+            memory_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+            VK_CALL(vkCmdPipelineBarrier2(object->host_barrier_command_buffer, &dep_info));
+            if ((vr = VK_CALL(vkEndCommandBuffer(object->host_barrier_command_buffer))))
+            {
+                hr = hresult_from_vk_result(vr);
+                goto fail_free_command_pool;
+            }
+        }
     }
 
     if (FAILED(hr = vkd3d_create_timeline_semaphore(device, 0, false, &object->submission_timeline)))
@@ -221,6 +262,7 @@ fail_free_command_pool:
 fail_destroy_mutex:
     pthread_mutex_destroy(&object->mutex);
     pthread_mutex_destroy(&object->command_queue_mutex);
+    vkd3d_free(object);
     return hr;
 }
 
@@ -5479,6 +5521,9 @@ static bool d3d12_command_list_gather_pending_queries(struct d3d12_command_list 
     {
         const struct dispatch_entry *d = &dispatches[i];
 
+        if (d->heap->flags & D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE)
+            list->cmd.wrote_host_readable = true;
+
         if (!(vkd3d_meta_get_query_gather_pipeline(&list->device->meta_ops,
                 d->heap->desc.Type, &gather_pipeline)))
             goto cleanup;
@@ -9483,6 +9528,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_
 
     d3d12_command_list_track_resource_usage(list, dst_resource, true);
     d3d12_command_list_track_resource_usage(list, src_resource, true);
+    if (is_cpu_accessible_heap(&dst_resource->heap_properties))
+        list->cmd.wrote_host_readable = true;
 
     d3d12_command_list_end_current_render_pass(list, true);
     d3d12_command_list_end_transfer_batch(list, false);
@@ -11155,6 +11202,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
     if (!d3d12_command_list_init_copy_texture_region(list, dst, dst_x, dst_y, dst_z, src, src_box, &copy_info))
         return;
 
+    if (is_cpu_accessible_heap(&impl_from_ID3D12Resource(dst->pResource)->heap_properties))
+        list->cmd.wrote_host_readable = true;
+
     d3d12_command_list_ensure_transfer_batch(list, copy_info.batch_type);
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
@@ -11291,6 +11341,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
     }
 
     d3d12_command_list_track_resource_usage(list, dst_resource, !d3d12_resource_may_alias_other_resources(dst_resource));
+    if (is_cpu_accessible_heap(&dst_resource->heap_properties))
+        list->cmd.wrote_host_readable = true;
     d3d12_command_list_track_resource_usage(list, src_resource, true);
 
     d3d12_command_list_end_current_render_pass(list, false);
@@ -11788,6 +11840,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
     /* We can't rely on D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER being
      * set for the copy-to-buffer case, since D3D12_TILE_COPY_FLAG_NONE behaves the same. */
     copy_to_buffer = !(flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+    if (copy_to_buffer && is_cpu_accessible_heap(&linear_res->heap_properties))
+        list->cmd.wrote_host_readable = true;
 
     if (d3d12_resource_is_texture(tiled_res))
     {
@@ -12864,6 +12918,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresource(d3d12_comman
 
     assert(d3d12_resource_is_texture(dst_resource));
     assert(d3d12_resource_is_texture(src_resource));
+
+    if (is_cpu_accessible_heap(&dst_resource->heap_properties))
+        list->cmd.wrote_host_readable = true;
 
     vk_image_resolve.srcSubresource = vk_image_subresource_layers_from_d3d12(
             src_resource->format, src_sub_resource_idx,
@@ -17892,6 +17949,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
     }
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
+    if (is_cpu_accessible_heap(&buffer->heap_properties))
+        list->cmd.wrote_host_readable = true;
 
     d3d12_command_list_track_query_heap(list, query_heap);
 
@@ -20056,6 +20115,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresourceRegion(d3d12_
     dst_resource = impl_from_ID3D12Resource(dst);
     src_resource = impl_from_ID3D12Resource(src);
 
+    if (is_cpu_accessible_heap(&dst_resource->heap_properties))
+        list->cmd.wrote_host_readable = true;
+
     /* Sampler feedback resolves are esoteric and need their own code paths. */
     if (mode == D3D12_RESOLVE_MODE_DECODE_SAMPLER_FEEDBACK)
     {
@@ -20258,6 +20320,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
     /* Always flush WBI batch if we're outside a render pass instance, since
      * otherwise we're only calling end_wbi_batch in end_current_render_pass. */
     do_flush = !(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE);
+    if (count)
+        list->cmd.wrote_host_readable = true;
 
     for (i = 0; i < count; ++i)
     {
@@ -21970,6 +22034,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_BuildRaytracingAccelerationStru
     }
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+    if (num_postbuild_info_descs)
+        list->cmd.wrote_host_readable = true;
 
     /* Do not batch TLAS and BLAS builds into the same command, since doing so
      * is disallowed if there are data dependencies between the builds. This
@@ -22031,6 +22097,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_EmitRaytracingAccelerationStruc
     }
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
+    if (num_acceleration_structures)
+        list->cmd.wrote_host_readable = true;
 
     d3d12_command_list_end_current_render_pass(list, true);
 
@@ -22071,6 +22139,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyRaytracingAccelerationStruc
     }
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+    if (mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE)
+        list->cmd.wrote_host_readable = true;
 
     d3d12_command_list_end_current_render_pass(list, true);
     d3d12_command_list_end_transfer_batch(list, false);
@@ -24404,13 +24474,40 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
 
     if (command_queue->vkd3d_queue->barrier_command_buffer)
     {
-        /* Append a full GPU barrier between submissions.
-         * This command buffer is SIMULTANEOUS_BIT. */
+        bool needs_host_barrier = false;
+
+        if (command_queue->vkd3d_queue->host_barrier_command_buffer)
+        {
+            needs_host_barrier = command_queue->device->debug_ring.active ||
+                    vkd3d_atomic_uint32_load_explicit(&command_queue->device->has_cpu_accessible_gpu_writable_heap,
+                            vkd3d_memory_order_acquire) != 0;
+#ifdef VKD3D_ENABLE_DESCRIPTOR_QA
+            needs_host_barrier = needs_host_barrier || command_queue->device->descriptor_qa_global_info != NULL;
+#endif
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+            needs_host_barrier = needs_host_barrier || VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS);
+#endif
+#ifdef VKD3D_ENABLE_PROFILING
+            needs_host_barrier = needs_host_barrier || vkd3d_uses_profiling();
+#endif
+            for (i = 0; !needs_host_barrier && i < command_list_count; ++i)
+            {
+                cmd_list = unsafe_impl_from_ID3D12CommandList(command_lists[i]);
+                if (cmd_list->cmd.wrote_host_readable)
+                    needs_host_barrier = true;
+            }
+        }
+
+        /* Append a full GPU barrier between submissions, plus host visibility
+         * when this submission (or active device/debug state) can write CPU-readable memory.
+         * These command buffers are SIMULTANEOUS_BIT. */
         cmd_cost[cmd_submit_count] = 0u;
 
         buffer = &buffers[cmd_submit_count++];
         buffer->sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-        buffer->commandBuffer = command_queue->vkd3d_queue->barrier_command_buffer;
+        buffer->commandBuffer = needs_host_barrier
+                ? command_queue->vkd3d_queue->host_barrier_command_buffer
+                : command_queue->vkd3d_queue->barrier_command_buffer;
     }
 
     if (command_list_count == 1 && num_transitions != 0)
@@ -25589,22 +25686,48 @@ static void d3d12_command_queue_wait_staggered_submission(struct d3d12_command_q
     VkSemaphoreWaitInfo wait_info;
     VkResult vr;
 
+    uint64_t value = command_queue->last_submission_timeline_value;
+
+    if (d3d12_device_uses_borealis_queue_policy(command_queue->device) &&
+            !command_queue->stagger_yields_to_priority)
+    {
+        /* Graphics and non-graphics queues share this Vulkan queue, which
+         * happens when the Borealis policy shares one queue. Keep up to
+         * VKD3D_BOREALIS_STAGGER_DEPTH chunks from this logical queue in
+         * flight instead of one, so that the GPU does not go idle while the
+         * host waits and submits the next chunk. A queue that staggers to
+         * let a higher-priority queue's work in sooner keeps one chunk,
+         * since that throttling exists for latency. Keep the history on the
+         * logical queue, since values from other queues may interleave on
+         * the Vulkan timeline. */
+        uint32_t idx = command_queue->stagger_history_index;
+        uint64_t previous = command_queue->stagger_history[idx];
+        command_queue->stagger_history[idx] = value;
+        command_queue->stagger_history_index = (idx + 1) % ARRAY_SIZE(command_queue->stagger_history);
+        if (!previous)
+            return;
+        value = previous;
+    }
+
     memset(&wait_info, 0, sizeof(wait_info));
     wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
     wait_info.semaphoreCount = 1;
     wait_info.pSemaphores = &command_queue->vkd3d_queue->submission_timeline;
-    wait_info.pValues = &command_queue->last_submission_timeline_value;
+    wait_info.pValues = &value;
 
     if ((vr = VK_CALL(vkWaitSemaphores(command_queue->device->vk_device, &wait_info, UINT64_MAX))))
         ERR("Failed to wait for semaphore, vr %d.\n", vr);
 }
 
-static bool d3d12_command_queue_needs_staggered_submissions(struct d3d12_command_queue *command_queue)
+static bool d3d12_command_queue_needs_staggered_submissions(struct d3d12_command_queue *command_queue,
+        bool *yields_to_priority)
 {
     uint64_t current_time_ns, queue_submit_time_ns;
+    bool ret = false, mixed_types = false;
     int32_t max_priority;
-    bool ret = false;
     unsigned int i;
+
+    *yields_to_priority = false;
 
     if (VKD3D_CONFIG_FLAG_IS_SET(NO_STAGGERED_SUBMIT))
         return false;
@@ -25642,11 +25765,18 @@ static bool d3d12_command_queue_needs_staggered_submissions(struct d3d12_command
              * devices with one queue family, or when setting single_queue. */
             if (q->desc.Type != command_queue->desc.Type &&
                     (q->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT || command_queue->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT))
-            {
-                ret = true;
-                goto unlock;
-            }
+                mixed_types = true;
         }
+    }
+
+    /* Finish the scan so that the caller also knows whether this queue
+     * yields to an active higher-priority queue. */
+    *yields_to_priority = command_queue->desc.Priority < max_priority;
+
+    if (mixed_types)
+    {
+        ret = true;
+        goto unlock;
     }
 
     if (command_queue->desc.Priority == max_priority)
@@ -25679,6 +25809,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     VkSemaphoreSubmitInfo signal_semaphore_infos[2];
     VkSemaphoreSubmitInfo *binary_semaphore_info;
     bool stagger_submissions, is_first, is_last;
+    bool stagger_yields_to_priority;
     VkSemaphoreSubmitInfo wait_semaphore_info;
     uint32_t cmd_index, cmd_count, total_cost;
     struct vkd3d_fence_wait_info fence_info;
@@ -25696,7 +25827,8 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     TRACE("queue %p, command_list_count %u, command_lists %p.\n",
           command_queue, exec->cmd_count, exec->cmd);
 
-    stagger_submissions = d3d12_command_queue_needs_staggered_submissions(command_queue);
+    stagger_submissions = d3d12_command_queue_needs_staggered_submissions(command_queue,
+            &stagger_yields_to_priority);
 
     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
     {
@@ -25720,6 +25852,14 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     else
         debug_capture = false;
 #endif
+
+    if (command_queue->stagger_submissions != stagger_submissions ||
+            command_queue->stagger_yields_to_priority != stagger_yields_to_priority)
+    {
+        memset(command_queue->stagger_history, 0, sizeof(command_queue->stagger_history));
+        command_queue->stagger_history_index = 0;
+        command_queue->stagger_yields_to_priority = stagger_yields_to_priority;
+    }
 
     if (command_queue->stagger_submissions != stagger_submissions)
     {

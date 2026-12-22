@@ -600,6 +600,14 @@ void d3d12_device_caps_override_application(struct d3d12_device *device)
 void vkd3d_physical_device_info_apply_workarounds(struct vkd3d_physical_device_info *info,
         struct d3d12_device *device)
 {
+    if (d3d12_device_uses_borealis_queue_policy(device))
+    {
+        /* Keep explicit attachment and shader-read layouts on Borealis. This
+         * only changes GPUs on which the driver exposes unified layouts. */
+        info->unified_image_layouts_features.unifiedImageLayouts = VK_FALSE;
+        info->unified_image_layouts_features.unifiedImageLayoutsVideo = VK_FALSE;
+    }
+
     /* A performance workaround for NV.
      * The 16 byte offset is a lie, as that is only actually required when we
      * use vectorized load-stores. When we emit vectorized load-store ops,
@@ -745,6 +753,20 @@ bool vkd3d_application_attempts_complex_multiview(void)
 
 VKD3D_DEBUG_CONTROL_BEHAVIOR_FLAGS vkd3d_debug_control_get_behavior_flags(void);
 
+bool d3d12_device_uses_borealis_queue_policy(const struct d3d12_device *device)
+{
+    /* Borealis reports this driver name on every Apple GPU it drives. No GPU
+     * generation is excluded: every Apple GPU is a tiler, the shared queue
+     * only changes devices that expose several queues but no compute-only
+     * family, and the layout change only applies where the driver exposes
+     * unified image layouts.
+     * The driver ID is not the key, since Borealis reports either
+     * VK_DRIVER_ID_MESA_HONEYKRISP or its own ID depending on its
+     * configuration. */
+    return !VKD3D_CONFIG_FLAG_IS_SET(SKIP_DRIVER_WORKAROUNDS) &&
+            !strcmp(device->device_info.vulkan_1_2_properties.driverName, "Borealis");
+}
+
 void d3d12_device_init_workarounds(struct d3d12_device *device)
 {
     uint32_t major, minor, patch;
@@ -786,6 +808,16 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
         case VK_DRIVER_ID_VULKAN_SC_EMULATION_ON_VULKAN:
         default:
             break;
+    }
+
+    if (d3d12_device_uses_borealis_queue_policy(device))
+    {
+        /* Use render-pass-local barriers instead of suspending rendering
+         * across command lists. Set them under either Borealis driver ID,
+         * since only the Honeykrisp ID enables them above. */
+        device->workarounds.tiler_renderpass_barriers = true;
+        device->workarounds.tiler_suspend_resume = false;
+        INFO("Using the Borealis queue policy, render-pass barriers and explicit image layouts.\n");
     }
 
     /* For testing purposes, allow us to exercise all code paths on all GPUs. */
