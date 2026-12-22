@@ -1629,6 +1629,8 @@ struct d3d12_null_descriptor_template
         } descriptors;
     } writes;
 
+    uint32_t mutable_type_masks[VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
+    VkDescriptorType mutable_fallback_types[VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
     unsigned int num_writes;
     unsigned int set_info_mask;
     bool has_mutable_descriptors;
@@ -6293,6 +6295,7 @@ static inline unsigned int d3d12_device_get_descriptor_handle_increment_size(
     }
 }
 
+uint32_t vkd3d_bindless_build_mutable_type_list(VkDescriptorType *list, uint32_t bindless_flags, uint32_t set_flags);
 uint32_t vkd3d_bindless_get_mutable_descriptor_type_size(struct d3d12_device *device);
 bool vkd3d_bindless_supports_embedded_mutable_type(struct d3d12_device *device, uint32_t flags);
 
