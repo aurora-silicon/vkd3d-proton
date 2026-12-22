@@ -754,6 +754,7 @@ static void *vkd3d_fence_worker_main(void *arg)
     };
 
     vkd3d_set_thread_name("vkd3d_fence");
+    vkd3d_set_thread_latency_critical();
 
     type_str = worker->queue->desc.Type < ARRAY_SIZE(type_to_str) ? type_to_str[worker->queue->desc.Type] : "";
 
@@ -26979,6 +26980,7 @@ static void *d3d12_command_queue_submission_worker_main(void *userdata)
     VKD3D_REGION_DECL(queue_execute);
 
     vkd3d_set_thread_name("vkd3d_queue");
+    vkd3d_set_thread_latency_critical();
     queue->submission_thread_tid = vkd3d_get_current_thread_id();
 
     if (FAILED(hr = d3d12_command_queue_transition_pool_init(&pool, queue)))

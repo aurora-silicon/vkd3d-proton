@@ -43,6 +43,10 @@ bool vkd3d_get_program_name(char program_name[VKD3D_PATH_MAX]);
 
 bool vkd3d_get_linux_kernel_version(uint32_t *major, uint32_t *minor, uint32_t *patch);
 
+/* Asks the OS scheduler to treat the calling thread as latency-critical. Use it
+ * only for internal threads that every submission or completion waits on. */
+void vkd3d_set_thread_latency_critical(void);
+
 enum vkd3d_application_engine_class
 {
     VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN = 0,
