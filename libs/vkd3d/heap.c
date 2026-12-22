@@ -411,6 +411,10 @@ static HRESULT d3d12_heap_init(struct d3d12_heap *heap, struct d3d12_device *dev
     pthread_mutex_init(&heap->placement_lock, NULL);
 #endif
 
+    if (is_cpu_accessible_gpu_writable_heap(&heap->desc.Properties))
+        vkd3d_atomic_uint32_store_explicit(&device->has_cpu_accessible_gpu_writable_heap, 1,
+                vkd3d_memory_order_release);
+
     d3d12_device_add_ref(heap->device);
     return S_OK;
 }

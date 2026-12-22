@@ -2971,6 +2971,7 @@ static HRESULT d3d12_device_create_vkd3d_queues(struct d3d12_device *device,
             hr = E_OUTOFMEMORY;
             goto out_destroy_queues;
         }
+        device->queue_families[i] = info;
 
         info->queue_count = queue_info->vk_queue_create_info[k++].queueCount;
 
@@ -2982,6 +2983,7 @@ static HRESULT d3d12_device_create_vkd3d_queues(struct d3d12_device *device,
 
         if (!(info->queues = vkd3d_calloc(info->queue_count, sizeof(*info->queues))))
         {
+            info->queue_count = 0;
             hr = E_OUTOFMEMORY;
             goto out_destroy_queues;
         }
@@ -3142,6 +3144,25 @@ static HRESULT vkd3d_select_queues(const struct d3d12_device *device,
         info->family_index[VKD3D_QUEUE_FAMILY_TRANSFER] = info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE];
 
     info->family_index[VKD3D_QUEUE_FAMILY_INTERNAL_COMPUTE] = info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE];
+
+    /* Under the Borealis policy, the normal graphics, compute and copy paths
+     * share one Vulkan queue unless the driver exposes a compute queue family
+     * without graphics. Borealis exposes compute-only and transfer-only
+     * families backed by the same kernel queue implementation when the kernel
+     * runs independent GPU queues. Route D3D12 copy queues to the compute-only
+     * family rather than the transfer-only family so copy-queue timestamp
+     * queries and compute-assisted copies execute natively on the family
+     * without transfer-only fallback queues, while compute and copy work still
+     * run on the GPU alongside graphics work instead of between it. */
+    if (d3d12_device_uses_borealis_queue_policy(device))
+    {
+        if (info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE] == info->family_index[VKD3D_QUEUE_FAMILY_GRAPHICS])
+            single_queue = true;
+        else if (!single_queue)
+            info->family_index[VKD3D_QUEUE_FAMILY_TRANSFER] = info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE];
+        INFO("Borealis queue policy: %s.\n", single_queue ? "one shared queue" :
+                "separate graphics and compute/copy queues");
+    }
 
     if (single_queue)
     {

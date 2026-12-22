@@ -4555,6 +4555,10 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
     vkd3d_queue_timeline_trace_register_instantaneous(&device->queue_timeline_trace,
             VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_COMMITTED_RESOURCE_ALLOCATION, object->res.cookie.index);
 
+    if (heap_properties && is_cpu_accessible_gpu_writable_heap(heap_properties))
+        vkd3d_atomic_uint32_store_explicit(&device->has_cpu_accessible_gpu_writable_heap, 1,
+                vkd3d_memory_order_release);
+
     *resource = object;
     return S_OK;
 
