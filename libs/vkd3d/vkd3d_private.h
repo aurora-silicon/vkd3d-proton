@@ -799,6 +799,7 @@ enum vkd3d_allocation_flag
     VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH  = (1u << 6),
     VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION  = (1u << 7),
     VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS = (1u << 8),
+    VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER = (1u << 9),
 };
 
 #define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 8)
@@ -905,6 +906,22 @@ static inline void vkd3d_memory_allocation_slice(struct vkd3d_memory_allocation 
 
     if (dst->cpu_address)
         dst->cpu_address = void_ptr_offset(dst->cpu_address, offset);
+}
+
+static inline void vkd3d_memory_allocation_slice_without_buffer(struct vkd3d_memory_allocation *dst,
+        const struct vkd3d_memory_allocation *src, VkDeviceSize offset, VkDeviceSize size)
+{
+    offset += src->realignment_offset;
+    memset(dst, 0, sizeof(*dst));
+    dst->resource.cookie = src->resource.cookie;
+    dst->resource.size = size;
+    dst->device_allocation = src->device_allocation;
+    dst->offset = src->offset + offset;
+    dst->cpu_address = src->cpu_address ? void_ptr_offset(src->cpu_address, offset) : NULL;
+    dst->heap_type = src->heap_type;
+    dst->explicit_global_buffer_usage = src->explicit_global_buffer_usage;
+    dst->clear_semaphore_value = src->clear_semaphore_value;
+    dst->chunk = src->chunk;
 }
 
 struct vkd3d_memory_free_range
@@ -1015,6 +1032,10 @@ bool vkd3d_allocate_image_memory_prefers_dedicated(struct d3d12_device *device,
         D3D12_HEAP_FLAGS heap_flags, const VkMemoryRequirements *requirements);
 HRESULT vkd3d_allocate_heap_memory(struct d3d12_device *device, struct vkd3d_memory_allocator *allocator,
         const struct vkd3d_allocate_heap_memory_info *info, struct vkd3d_memory_allocation *allocation);
+HRESULT vkd3d_memory_allocation_create_global_buffer(struct vkd3d_memory_allocation *allocation,
+        struct d3d12_device *device, struct vkd3d_memory_allocator *allocator,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        VkDeviceSize alignment);
 
 HRESULT vkd3d_memory_allocator_init(struct vkd3d_memory_allocator *allocator, struct d3d12_device *device);
 void vkd3d_memory_allocator_cleanup(struct vkd3d_memory_allocator *allocator, struct d3d12_device *device);
@@ -1049,6 +1070,8 @@ struct d3d12_heap
 
     D3D12_HEAP_DESC desc;
     struct vkd3d_memory_allocation allocation;
+    pthread_mutex_t global_buffer_lock;
+    uint32_t global_buffer_ready;
 
     priority_info priority;
 
@@ -1066,6 +1089,7 @@ struct d3d12_heap
 
 HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
         void *host_address, struct d3d12_heap **heap);
+HRESULT d3d12_heap_ensure_global_buffer(struct d3d12_heap *heap);
 HRESULT d3d12_device_validate_custom_heap_type(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties);
 
@@ -1322,6 +1346,9 @@ HRESULT vkd3d_allocate_internal_buffer_memory(struct d3d12_device *device, VkBuf
 HRESULT vkd3d_create_buffer(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         const D3D12_RESOURCE_DESC1 *desc, const char *tag, VkBuffer *vk_buffer);
+HRESULT vkd3d_get_buffer_memory_requirements(struct d3d12_device *device,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        const D3D12_RESOURCE_DESC1 *desc, VkMemoryRequirements *memory_requirements);
 HRESULT vkd3d_create_buffer_explicit_usage(struct d3d12_device *device,
         VkBufferUsageFlags2KHR vk_usage, VkDeviceSize vk_size, const char *tag, VkBuffer *vk_buffer);
 HRESULT vkd3d_get_image_allocation_info(struct d3d12_device *device,

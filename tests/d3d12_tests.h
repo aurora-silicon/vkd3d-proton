@@ -621,3 +621,4 @@ decl_test(test_precise_mad_dxbc);
 decl_test(test_precise_mad_dxil);
 decl_test(test_viewport_index_robustness_dxbc);
 decl_test(test_viewport_index_robustness_dxil);
+decl_test(test_lazy_heap_global_buffer);

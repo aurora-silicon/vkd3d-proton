@@ -87,6 +87,7 @@ static void d3d12_heap_destroy(struct d3d12_heap *heap)
 #endif
 
     vkd3d_free_memory(heap->device, &heap->device->memory_allocator, &heap->allocation);
+    pthread_mutex_destroy(&heap->global_buffer_lock);
     vkd3d_private_store_destroy(&heap->private_store);
     vkd3d_free(heap);
 }
@@ -337,7 +338,9 @@ static HRESULT d3d12_heap_init(struct d3d12_heap *heap, struct d3d12_device *dev
     }
 
     if (!(alloc_info.heap_desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS))
-        alloc_info.extra_allocation_flags |= VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS;
+        alloc_info.extra_allocation_flags |=
+                VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS |
+                VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER;
 
     if (!VKD3D_CONFIG_FLAG_IS_SET(DAMAGE_NOT_ZEROED_ALLOCATIONS))
     {
@@ -385,6 +388,15 @@ static HRESULT d3d12_heap_init(struct d3d12_heap *heap, struct d3d12_device *dev
         return hr;
     }
 
+    if (pthread_mutex_init(&heap->global_buffer_lock, NULL))
+    {
+        vkd3d_free_memory(device, &device->memory_allocator, &heap->allocation);
+        vkd3d_private_store_destroy(&heap->private_store);
+        return E_OUTOFMEMORY;
+    }
+
+    heap->global_buffer_ready = !(heap->allocation.flags & VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER);
+
     heap->priority.allows_dynamic_residency = 
         device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory &&
         heap->allocation.chunk == NULL /* not suballocated */ &&
@@ -401,6 +413,26 @@ static HRESULT d3d12_heap_init(struct d3d12_heap *heap, struct d3d12_device *dev
 
     d3d12_device_add_ref(heap->device);
     return S_OK;
+}
+
+HRESULT d3d12_heap_ensure_global_buffer(struct d3d12_heap *heap)
+{
+    HRESULT hr = S_OK;
+
+    if (vkd3d_atomic_uint32_load_explicit(&heap->global_buffer_ready, vkd3d_memory_order_acquire))
+        return S_OK;
+
+    pthread_mutex_lock(&heap->global_buffer_lock);
+    if (!vkd3d_atomic_uint32_load_explicit(&heap->global_buffer_ready, vkd3d_memory_order_relaxed))
+    {
+        hr = vkd3d_memory_allocation_create_global_buffer(&heap->allocation,
+                heap->device, &heap->device->memory_allocator,
+                &heap->desc.Properties, heap->desc.Flags, heap->desc.Alignment);
+        if (SUCCEEDED(hr))
+            vkd3d_atomic_uint32_store_explicit(&heap->global_buffer_ready, 1, vkd3d_memory_order_release);
+    }
+    pthread_mutex_unlock(&heap->global_buffer_lock);
+    return hr;
 }
 
 HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
