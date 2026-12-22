@@ -9629,8 +9629,9 @@ static void d3d12_device_caps_init_feature_options(struct d3d12_device *device)
     options->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
     options->PSSpecifiedStencilRefSupported = vk_info->EXT_shader_stencil_export;
     options->TypedUAVLoadAdditionalFormats = d3d12_device_determine_additional_typed_uav_support(device);
-    options->ROVsSupported = device->device_info.fragment_shader_interlock_features.fragmentShaderPixelInterlock &&
-            device->device_info.fragment_shader_interlock_features.fragmentShaderSampleInterlock;
+    options->ROVsSupported = device->device_info.fragment_shader_interlock_features.fragmentShaderSampleInterlock &&
+            (device->device_info.fragment_shader_interlock_features.fragmentShaderPixelInterlock ||
+             (device->workarounds.quirks.global_quirks & VKD3D_SHADER_QUIRK_ROV_SAMPLE_INTERLOCK));
     options->ConservativeRasterizationTier = d3d12_device_determine_conservative_rasterization_tier(device);
     options->MaxGPUVirtualAddressBitsPerResource = 40; /* XXX */
     options->StandardSwizzle64KBSupported = FALSE;

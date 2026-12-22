@@ -26,6 +26,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <dxil_spirv_c.h>
+#include "spirv/unified1/spirv.h"
 
 static bool dxil_match_shader_visibility(enum vkd3d_shader_visibility visibility,
                                          dxil_spv_shader_stage stage)
@@ -1513,6 +1514,59 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
     return VKD3D_OK;
 }
 
+/* Turn pixel interlock into sample interlock (VKD3D_SHADER_QUIRK_ROV_SAMPLE_INTERLOCK).
+ * Capabilities and execution modes come before the first function. */
+static void vkd3d_shader_rov_pixel_to_sample_interlock(uint32_t *words, size_t word_count,
+        const struct vkd3d_shader_compile_arguments *compiler_args, vkd3d_shader_hash_t hash)
+{
+    bool rewrote = false;
+    size_t offset = 5;
+    unsigned int i;
+
+    while (offset < word_count)
+    {
+        uint32_t count = words[offset] >> 16;
+        uint32_t op = words[offset] & 0xffffu;
+
+        if (!count || count > word_count - offset || op == SpvOpFunction)
+            break;
+
+        if (op == SpvOpCapability && count == 2 &&
+                words[offset + 1] == SpvCapabilityFragmentShaderPixelInterlockEXT)
+        {
+            words[offset + 1] = SpvCapabilityFragmentShaderSampleInterlockEXT;
+            rewrote = true;
+        }
+        else if (op == SpvOpExecutionMode && count == 3)
+        {
+            if (words[offset + 2] == SpvExecutionModePixelInterlockOrderedEXT)
+                words[offset + 2] = SpvExecutionModeSampleInterlockOrderedEXT;
+            else if (words[offset + 2] == SpvExecutionModePixelInterlockUnorderedEXT)
+                words[offset + 2] = SpvExecutionModeSampleInterlockUnorderedEXT;
+        }
+
+        offset += count;
+    }
+
+    if (!rewrote)
+        return;
+
+    INFO("Shader %016"PRIx64": ROV runs with sample interlock.\n", hash);
+
+    for (i = 0; i < compiler_args->parameter_count; i++)
+    {
+        const struct vkd3d_shader_parameter *parameter = &compiler_args->parameters[i];
+
+        if (parameter->name == VKD3D_SHADER_PARAMETER_NAME_RASTERIZER_SAMPLE_COUNT &&
+                (parameter->type != VKD3D_SHADER_PARAMETER_TYPE_IMMEDIATE_CONSTANT ||
+                 parameter->immediate_constant.u32 > 1))
+        {
+            WARN("Shader %016"PRIx64": ROV with MSAA runs with sample interlock; "
+                    "invocations covering disjoint samples of a pixel are not ordered.\n", hash);
+        }
+    }
+}
+
 int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
         struct vkd3d_shader_code *spirv,
         struct vkd3d_shader_code_debug *spirv_debug,
@@ -1702,6 +1756,11 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
         }
 
         memcpy(code, compiled.data, compiled.size);
+        if (quirks & VKD3D_SHADER_QUIRK_ROV_SAMPLE_INTERLOCK)
+        {
+            vkd3d_shader_rov_pixel_to_sample_interlock(code, compiled.size / sizeof(uint32_t),
+                    compiler_args, hash);
+        }
         spirv->code = code;
         spirv->size = compiled.size;
     }

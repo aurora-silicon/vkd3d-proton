@@ -217,6 +217,10 @@ commas or semicolons.
     - `skip_wbi_markers` - `WriteBufferImmediate` entries in `MARKER_IN` and `MARKER_OUT` mode write nothing.
       `DEFAULT` mode writes are unaffected. The application's breadcrumbs are then missing from a dump taken
       after a device loss. Set by default for Cyberpunk 2077.
+    - `rov_sample_interlock` - On a device that exposes `fragmentShaderSampleInterlock` but not
+      `fragmentShaderPixelInterlock`, reports ROV support and runs ROV shaders with sample interlock.
+      Exact for single-sampled pipelines; with MSAA, pixel-rate invocations covering disjoint samples of
+      one pixel are not ordered. Set by default on Borealis.
  - `VKD3D_DEBUG` - controls the debug level for log messages produced by
    vkd3d-proton. Accepts the following values: none, err, info, fixme, warn, trace.
  - `VKD3D_SHADER_DEBUG` - controls the debug level for log messages produced by
