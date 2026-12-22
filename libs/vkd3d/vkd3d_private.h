@@ -3617,6 +3617,17 @@ struct d3d12_command_list
     VkPipeline command_buffer_pipeline;
 
     struct vkd3d_rendering_info rendering_info;
+
+    /* Render pass continuation across command lists (Borealis policy, see
+     * d3d12_command_queue_execute()): the attachments of the list's first and
+     * last render pass instance, whether the first loads its attachments and
+     * only commands without cost (resource barriers, WriteBufferImmediate,
+     * state) came before it, and whether the list ended inside the last. */
+    uint64_t rp_first_key;
+    uint64_t rp_last_key;
+    bool rp_seen;
+    bool rp_head_clean;
+    bool rp_tail_open;
     struct vkd3d_dynamic_state dynamic_state;
     struct vkd3d_pipeline_bindings graphics_bindings;
     struct vkd3d_pipeline_bindings compute_bindings;
@@ -3928,6 +3939,9 @@ struct d3d12_command_queue_submission_execute
 {
     VkCommandBufferSubmitInfo *cmd;
     uint32_t *cmd_cost;
+    /* Non-zero: this command buffer continues the render pass the one before
+     * it ended in (Borealis policy only, else NULL). */
+    uint8_t *cmd_continues;
     struct d3d12_command_allocator **command_allocators;
     UINT cmd_count;
     UINT num_command_allocators;
