@@ -832,6 +832,18 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
         INFO("Using the Borealis queue policy, render-pass barriers and explicit image layouts.\n");
     }
 
+    /* Apple GPUs order fragment shader interlocks by covered sample, so Borealis
+     * exposes sample interlock only. Run ROVs with sample interlock there, or on any
+     * such device with VKD3D_CONFIG=rov_sample_interlock: exact for single-sampled
+     * pipelines, and unordered across disjoint coverage of one pixel with MSAA. */
+    if (device->device_info.fragment_shader_interlock_features.fragmentShaderSampleInterlock &&
+            !device->device_info.fragment_shader_interlock_features.fragmentShaderPixelInterlock &&
+            (VKD3D_CONFIG_FLAG_IS_SET(ROV_SAMPLE_INTERLOCK) || d3d12_device_uses_borealis_queue_policy(device)))
+    {
+        device->workarounds.quirks.global_quirks |= VKD3D_SHADER_QUIRK_ROV_SAMPLE_INTERLOCK;
+        INFO("Running rasterizer ordered views with sample interlock.\n");
+    }
+
     /* For testing purposes, allow us to exercise all code paths on all GPUs. */
     if (vkd3d_debug_control_get_behavior_flags() & VKD3D_DEBUG_CONTROL_BEHAVIOR_ENABLE_TILER_SYNC)
         device->workarounds.tiler_renderpass_barriers = true;
