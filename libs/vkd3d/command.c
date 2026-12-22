@@ -20429,7 +20429,23 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
                 || (list->query_resolve_count)
                 || (list->rtas_batch.build_info_count);
 
-        if (do_batch)
+        if (mode != D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT && VKD3D_CONFIG_FLAG_IS_SET(SKIP_WBI_MARKERS))
+        {
+            /* skip_wbi_markers: MARKER_IN and MARKER_OUT writes are progress
+             * breadcrumbs the application reads after a device loss. Record
+             * nothing for them: no buffer marker and no batch entry. DEFAULT
+             * writes are data and are never skipped, and they are flushed
+             * where they would have been with the marker written: a
+             * MARKER_IN that would have joined a batch holding DEFAULT
+             * writes flushes that batch at the end of the call, so keep that
+             * flush. With no DEFAULT write pending, a skipped marker ends no
+             * render pass. The flush check below still runs, so DEFAULT
+             * entries this call left pending outside a render pass are
+             * flushed at its last entry as before. */
+            if (do_batch && mode == D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN && list->wbi_batch.batch_len)
+                do_flush = true;
+        }
+        else if (do_batch)
         {
             batch_entry = list->wbi_batch.batch_len++;
 

@@ -214,6 +214,9 @@ commas or semicolons.
       so it should not be a real issue even on lower VRAM cards.
     - `force_host_cached` - Forces all host visible allocations to be CACHED, which greatly accelerates captures.
     - `no_invariant_position` - Avoids workarounds for invariant position. The workaround is enabled by default.
+    - `skip_wbi_markers` - `WriteBufferImmediate` entries in `MARKER_IN` and `MARKER_OUT` mode write nothing.
+      `DEFAULT` mode writes are unaffected. The application's breadcrumbs are then missing from a dump taken
+      after a device loss. Set by default for Cyberpunk 2077.
  - `VKD3D_DEBUG` - controls the debug level for log messages produced by
    vkd3d-proton. Accepts the following values: none, err, info, fixme, warn, trace.
  - `VKD3D_SHADER_DEBUG` - controls the debug level for log messages produced by
