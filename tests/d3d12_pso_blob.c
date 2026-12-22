@@ -378,3 +378,109 @@ void test_pipeline_library(void)
     destroy_test_context(&context);
 }
 
+void test_spirv_stage_cache(void)
+{
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics_desc;
+    D3D12_ROOT_SIGNATURE_DESC root_signature_desc;
+    ID3D12RootSignature *root_signature, *root_signature_alt;
+    static const float clear_black[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    ID3D12PipelineState *psos[24], *alt_pso;
+    struct test_context_desc desc;
+    struct test_context context;
+    uint32_t color_cold, color_cached;
+    unsigned int i;
+    HRESULT hr;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_pipeline = true;
+    desc.no_root_signature = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    memset(&root_signature_desc, 0, sizeof(root_signature_desc));
+    hr = create_root_signature(context.device, &root_signature_desc, &root_signature);
+    ok(hr == S_OK, "Failed to create root signature, hr %#x.\n", (int)hr);
+
+    root_signature_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    hr = create_root_signature(context.device, &root_signature_desc, &root_signature_alt);
+    ok(hr == S_OK, "Failed to create alternate root signature, hr %#x.\n", (int)hr);
+
+    /* Create 24 distinct DXIL graphics PSOs sharing the same VS and PS shaders with
+     * distinct blend/rasterizer states so every PSO after the first hits the SPIR-V stage cache. */
+    for (i = 0; i < ARRAY_SIZE(psos); i++)
+    {
+        init_pipeline_state_desc_dxil(&graphics_desc, root_signature,
+                context.render_target_desc.Format, NULL, NULL, NULL);
+        graphics_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        graphics_desc.RasterizerState.DepthBias = (INT)i;
+        graphics_desc.BlendState.RenderTarget[0].BlendEnable = (i > 0 && i < ARRAY_SIZE(psos) - 1);
+        graphics_desc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+        graphics_desc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
+        graphics_desc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        graphics_desc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+        graphics_desc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+        graphics_desc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+
+        hr = ID3D12Device_CreateGraphicsPipelineState(context.device, &graphics_desc,
+                &IID_ID3D12PipelineState, (void **)&psos[i]);
+        ok(hr == S_OK, "Failed to create DXIL graphics PSO %u, hr %#x.\n", i, (int)hr);
+    }
+
+    /* Also compile with a distinct root signature to verify stage-cache key separation. */
+    init_pipeline_state_desc_dxil(&graphics_desc, root_signature_alt,
+            context.render_target_desc.Format, NULL, NULL, NULL);
+    graphics_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    hr = ID3D12Device_CreateGraphicsPipelineState(context.device, &graphics_desc,
+            &IID_ID3D12PipelineState, (void **)&alt_pso);
+    ok(hr == S_OK, "Failed to create alternate-RS DXIL graphics PSO, hr %#x.\n", (int)hr);
+
+    /* Render with cold-translated PSO[0]. */
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, context.rtv, clear_black, 0, NULL);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, psos[0]);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    {
+        struct resource_readback rb;
+        get_texture_readback_with_command_list(context.render_target, 0, &rb, context.queue, context.list);
+        color_cold = get_readback_uint(&rb, 16, 16, 0);
+        release_resource_readback(&rb);
+    }
+    ok(color_cold != 0, "Cold DXIL PSO rendered black (0x%08x).\n", color_cold);
+
+    /* Render with stage-cache-hit PSO[23] and verify identical pixel output. */
+    reset_command_list(context.list, context.allocator);
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, context.rtv, clear_black, 0, NULL);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, psos[ARRAY_SIZE(psos) - 1]);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    {
+        struct resource_readback rb;
+        get_texture_readback_with_command_list(context.render_target, 0, &rb, context.queue, context.list);
+        color_cached = get_readback_uint(&rb, 16, 16, 0);
+        release_resource_readback(&rb);
+    }
+    ok(color_cached == color_cold,
+            "Stage-cache-hit PSO rendered 0x%08x, expected 0x%08x.\n", color_cached, color_cold);
+
+    ID3D12PipelineState_Release(alt_pso);
+    for (i = 0; i < ARRAY_SIZE(psos); i++)
+        ID3D12PipelineState_Release(psos[i]);
+    ID3D12RootSignature_Release(root_signature_alt);
+    ID3D12RootSignature_Release(root_signature);
+    destroy_test_context(&context);
+}
+
