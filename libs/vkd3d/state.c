@@ -8329,6 +8329,9 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
     vk_binding->binding = set_info->binding_index;
     vk_binding->descriptorType = set_info->vk_descriptor_type;
     vk_binding->descriptorCount = d3d12_max_descriptor_count_from_heap_type(device, set_info->heap_type);
+    if (set_info->heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            d3d12_device_uses_view_versions(device))
+        vk_binding->descriptorCount += CP_VIEW_COUNT;
     vk_binding->stageFlags = VK_SHADER_STAGE_ALL;
     vk_binding->pImmutableSamplers = NULL;
 

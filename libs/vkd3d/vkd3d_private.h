@@ -1189,6 +1189,7 @@ struct d3d12_sparse_info
 
 struct vkd3d_view_map
 {
+    struct d3d12_resource *cp_reflection_resource;
     spinlock_t spinlock;
     struct hash_map map;
 #ifdef VKD3D_ENABLE_DESCRIPTOR_QA
@@ -1397,6 +1398,7 @@ enum vkd3d_view_type
 
 struct vkd3d_view
 {
+    struct d3d12_resource *cp_reflection_resource;
     LONG refcount;
     enum vkd3d_view_type type;
     struct vkd3d_cookie cookie;
@@ -2917,9 +2919,42 @@ struct vkd3d_descriptor_heap_meta_allocation
 };
 
 /* ID3D12CommandAllocator */
+/* Four CBVs per version. Bound spare heap space to 32K descriptors.
+ * If the pool or a page fills, later draws keep the public buffers. */
+#define CP_VIEW_ROWS 128u
+#define CP_VIEW_PAGES 64u
+#define CP_VIEW_COUNT (CP_VIEW_PAGES * CP_VIEW_ROWS * 4u)
+struct cp_view_page
+{
+    uint32_t held;
+    struct cp_view_page *next;
+    /* Check other buffer slots at submit, once descriptors are final. */
+    uint32_t last[22], slots[4096], slot_count;
+};
+struct cp_view_record
+{
+    struct d3d12_descriptor_heap *heap;
+    struct cp_view_page *page;
+    const struct vkd3d_descriptor_metadata_view *views;
+    uint32_t count, must, start[CP_VIEW_ROWS];
+    bool primary[CP_VIEW_ROWS];
+    uint64_t dst, src;
+    ID3D12Resource *resource;
+    ID3D12Resource *overwritten;
+    uint64_t overwrite_dst;
+    unsigned int texture_steps;
+    struct d3d12_resource *textures[2];
+    uint64_t tex_mem[2];
+    uintptr_t upload_mem, public_mem;
+    bool mixed_release;
+    unsigned int phase, width, layer, draws;
+    bool invalid, mapped, released, hdr, cut, hdr_done;
+};
+
 struct d3d12_command_allocator
 {
     ID3D12CommandAllocator ID3D12CommandAllocator_iface;
+    struct cp_view_page *cp_view_owned;
     LONG refcount;
     LONG internal_refcount;
 
@@ -3444,7 +3479,7 @@ enum
     VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE = 1u << 0,
 };
 
-#define VKD3D_MAX_COMMAND_LIST_SEQUENCES 2
+#define VKD3D_MAX_COMMAND_LIST_SEQUENCES 4
 
 #define VKD3D_COMMAND_COST_LOW              (1u)
 #define VKD3D_COMMAND_COST_HIGH             (16u)
@@ -3496,8 +3531,20 @@ struct d3d12_command_list_clear_uav_tracking
     bool has_visible_clear_stage;
 };
 
+struct cp_reflection_record
+{
+    unsigned stage;
+    struct d3d12_descriptor_heap *heap;
+    const struct vkd3d_descriptor_metadata_view *views;
+    uint32_t table[4][7];
+    struct d3d12_resource *a[6], *half, *constants, *inputs[4];
+};
+
 struct d3d12_command_list_sequence
 {
+    struct cp_reflection_record reflections;
+    struct cp_view_record view_versions;
+    bool cp_view_started;
     /* A command list can be split into multiple sequences of
      * init -> command -> init -> command.
      * This facilitates batching.
@@ -7481,6 +7528,7 @@ bool d3d12_device_allow_emulated_vrs_tier_2(struct d3d12_device *device);
 bool d3d12_device_allow_emulated_barycentrics(struct d3d12_device *device);
 bool vkd3d_application_has_broken_wave128(void);
 bool vkd3d_application_requires_min16_denorms(void);
+bool d3d12_device_uses_view_versions(const struct d3d12_device *device);
 bool vkd3d_application_attempts_complex_multiview(void);
 bool d3d12_device_uses_borealis_queue_policy(const struct d3d12_device *device);
 void d3d12_device_init_workarounds(struct d3d12_device *device);

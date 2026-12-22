@@ -33,6 +33,7 @@
       "name" : "Sam4.exe"
     },
     {
+      "applicationFeatures" : [ "VIEW_VERSIONS" ],
       "configEnable" : [ "ALLOW_SBT_COLLECTION", "SKIP_WBI_MARKERS" ],
       "name" : "Cyberpunk2077.exe"
     },
