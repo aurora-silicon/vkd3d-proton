@@ -129,7 +129,7 @@ void vkd3d_va_map_insert(struct vkd3d_va_map *va_map, struct vkd3d_unique_resour
     struct vkd3d_va_block *block;
     size_t index;
 
-    if (resource->size >= VKD3D_VA_BLOCK_SIZE)
+    if (resource->size >= VKD3D_VA_BLOCK_SIZE && resource->va < VKD3D_SYNTHETIC_VA_BASE)
     {
         min_va = resource->va;
         max_va = resource->va + resource->size;
@@ -179,7 +179,7 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
     struct vkd3d_va_block *block;
     size_t index;
 
-    if (resource->size >= VKD3D_VA_BLOCK_SIZE)
+    if (resource->size >= VKD3D_VA_BLOCK_SIZE && resource->va < VKD3D_SYNTHETIC_VA_BASE)
     {
         min_va = resource->va;
         max_va = resource->va + resource->size;
@@ -221,7 +221,8 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
 
 static struct vkd3d_unique_resource *vkd3d_va_map_deref_mutable(struct vkd3d_va_map *va_map, VkDeviceAddress va)
 {
-    struct vkd3d_va_block *block = vkd3d_va_map_find_block(va_map, va);
+    struct vkd3d_va_block *block = va < VKD3D_SYNTHETIC_VA_BASE
+            ? vkd3d_va_map_find_block(va_map, va) : NULL;
     struct vkd3d_unique_resource *resource = NULL;
 
     if (block)

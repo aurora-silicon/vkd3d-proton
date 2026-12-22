@@ -342,6 +342,10 @@ struct vkd3d_fence_worker
 #define VKD3D_VA_NEXT_COUNT (1ull << VKD3D_VA_NEXT_BITS)
 #define VKD3D_VA_NEXT_MASK (VKD3D_VA_NEXT_COUNT - 1)
 
+/* Synthetic address range above 48-bit hardware GPU VAs for TRANSFER_DST-only
+ * READBACK allocations that do not request VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT. */
+#define VKD3D_SYNTHETIC_VA_BASE (1ull << 48)
+
 void vkd3d_add_wait_to_all_queues(struct d3d12_device *device,
         VkSemaphore vk_semaphore, uint64_t value);
 HRESULT vkd3d_create_timeline_semaphore(struct d3d12_device *device,
@@ -806,6 +810,7 @@ enum vkd3d_allocation_flag
     VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH  = (1u << 6),
     VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION  = (1u << 7),
     VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS = (1u << 8),
+    VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS = (1u << 9),
 };
 
 #define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 8)
@@ -1007,6 +1012,7 @@ struct vkd3d_memory_allocator
     size_t chunks_count;
 
     struct vkd3d_va_map va_map;
+    UINT64 next_synthetic_va;
 
     /* For workaround purposes. Hold onto sparse resources in a ring buffer so that
      * their VAs remain valid longer than they should. */
