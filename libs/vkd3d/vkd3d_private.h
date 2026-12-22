@@ -1531,6 +1531,9 @@ typedef uintptr_t vkd3d_cpu_descriptor_va_t;
 
 void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst, vkd3d_cpu_descriptor_va_t src,
         unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device);
+void d3d12_desc_gather(struct d3d12_device *device, D3D12_CPU_DESCRIPTOR_HANDLE dst,
+        const D3D12_CPU_DESCRIPTOR_HANDLE *sources, unsigned int count, unsigned int increment,
+        D3D12_DESCRIPTOR_HEAP_TYPE heap_type);
 void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst,
         vkd3d_cpu_descriptor_va_t src, struct d3d12_device *device);
 

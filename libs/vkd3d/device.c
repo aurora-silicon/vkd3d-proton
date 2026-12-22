@@ -6059,6 +6059,27 @@ static inline void d3d12_device_copy_descriptors(struct d3d12_device *device,
 
     increment = d3d12_device_get_descriptor_handle_increment_size(device, descriptor_heap_type);
 
+#ifndef VKD3D_ENABLE_DESCRIPTOR_QA
+    if (dst_descriptor_range_count == 1 && src_descriptor_range_count > 1 &&
+            dst_descriptor_range_sizes && dst_descriptor_range_sizes[0] == src_descriptor_range_count &&
+            (descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+            descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) &&
+            !d3d12_device_use_embedded_mutable_descriptors(device) &&
+            (d3d12_desc_decode_va(dst_descriptor_range_offsets[0].ptr).heap->desc.Flags &
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+    {
+        for (src_range_idx = 0; src_descriptor_range_sizes && src_range_idx < src_descriptor_range_count; ++src_range_idx)
+            if (src_descriptor_range_sizes[src_range_idx] != 1)
+                break;
+        if (!src_descriptor_range_sizes || src_range_idx == src_descriptor_range_count)
+        {
+            d3d12_desc_gather(device, dst_descriptor_range_offsets[0], src_descriptor_range_offsets,
+                    src_descriptor_range_count, increment, descriptor_heap_type);
+            return;
+        }
+    }
+#endif
+
     dst_range_idx = dst_idx = 0;
     src_range_idx = src_idx = 0;
     while (dst_range_idx < dst_descriptor_range_count && src_range_idx < src_descriptor_range_count)
