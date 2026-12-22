@@ -493,6 +493,13 @@ static bool d3d12_device_prefers_general_depth_stencil(const struct d3d12_device
          * either way. */
         return true;
     }
+    else if (d3d12_device_uses_borealis_queue_policy(device))
+    {
+        /* Borealis keeps depth/stencil compression in GENERAL and avoids
+         * per-command-list DSV promote/decay SHADER_READ barriers that break
+         * cross-command-buffer render-pass packing on parallel D3D12 passes. */
+        return true;
+    }
 
     return false;
 }
