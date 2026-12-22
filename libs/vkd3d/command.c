@@ -11147,13 +11147,32 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
     struct vkd3d_copy_image_to_buffer_args compute_args;
     struct vkd3d_copy_image_info copy_pipeline_info;
     struct vkd3d_texture_view_desc src_view_desc;
+    struct vkd3d_scratch_allocation scratch;
     VkWriteDescriptorSet vk_descriptor_write;
     VkDescriptorImageInfo vk_src_image_info;
     struct vkd3d_view *src_view = NULL;
+    VkDeviceSize tight_row_pitch, scratch_size;
     VkDependencyInfo dep_info;
     VkMemoryBarrier2 barrier;
     uint32_t view_index;
+    bool use_scratch;
     bool use_heap;
+
+    tight_row_pitch = (VkDeviceSize)info->copy.buffer_image.imageExtent.width * sizeof(uint32_t);
+    scratch_size = tight_row_pitch * info->copy.buffer_image.imageExtent.height;
+    use_scratch = !!(dst_resource->mem.flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS);
+
+    if (use_scratch)
+    {
+        if (!scratch_size)
+            return;
+        if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
+                VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE, scratch_size, 16, ~0u, &scratch))
+        {
+            ERR("Failed to allocate scratch memory.\n");
+            return;
+        }
+    }
 
     d3d12_command_list_invalidate_current_pipeline(list, true);
     d3d12_command_list_update_global_descriptor_buffer_meta(list);
@@ -11233,12 +11252,12 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
     }
 
     memset(&compute_args, 0, sizeof(compute_args));
-    compute_args.dst_va = dst_resource->res.va + info->dst.PlacedFootprint.Offset;
+    compute_args.dst_va = use_scratch ? scratch.va : dst_resource->res.va + info->dst.PlacedFootprint.Offset;
     compute_args.offset.x = info->copy.buffer_image.imageOffset.x;
     compute_args.offset.y = info->copy.buffer_image.imageOffset.y;
     compute_args.extent.width = info->copy.buffer_image.imageExtent.width;
     compute_args.extent.height = info->copy.buffer_image.imageExtent.height;
-    compute_args.row_pitch = info->dst.PlacedFootprint.Footprint.RowPitch;
+    compute_args.row_pitch = use_scratch ? (uint32_t)tight_row_pitch : info->dst.PlacedFootprint.Footprint.RowPitch;
 
     d3d12_command_list_meta_push_data(list, list->cmd.vk_command_buffer,
             copy_pipeline_info.vk_pipeline_layout,
@@ -11253,7 +11272,7 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = use_scratch ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT;
 
     memset(&dep_info, 0, sizeof(dep_info));
     dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -11261,6 +11280,64 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
     dep_info.pMemoryBarriers = &barrier;
 
     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+
+    if (use_scratch)
+    {
+        VkDeviceSize dst_base = dst_resource->mem.offset + info->dst.PlacedFootprint.Offset;
+        VkDeviceSize row_pitch = info->dst.PlacedFootprint.Footprint.RowPitch;
+        uint32_t height = info->copy.buffer_image.imageExtent.height;
+        VkBufferCopy2 stack_regions[64];
+        VkBufferCopy2 *regions = stack_regions;
+        VkCopyBufferInfo2 copy_info;
+        uint32_t region_count;
+
+        if (row_pitch == tight_row_pitch || height <= 1)
+        {
+            region_count = 1;
+            regions[0].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+            regions[0].pNext = NULL;
+            regions[0].srcOffset = scratch.offset;
+            regions[0].dstOffset = dst_base;
+            regions[0].size = scratch_size;
+        }
+        else
+        {
+            uint32_t y;
+
+            region_count = height;
+            if (region_count > ARRAY_SIZE(stack_regions))
+            {
+                if (!(regions = vkd3d_malloc(region_count * sizeof(*regions))))
+                {
+                    ERR("Failed to allocate buffer copy regions.\n");
+                    goto cleanup_compute;
+                }
+            }
+
+            for (y = 0; y < height; y++)
+            {
+                regions[y].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+                regions[y].pNext = NULL;
+                regions[y].srcOffset = scratch.offset + y * tight_row_pitch;
+                regions[y].dstOffset = dst_base + y * row_pitch;
+                regions[y].size = tight_row_pitch;
+            }
+        }
+
+        copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
+        copy_info.pNext = NULL;
+        copy_info.srcBuffer = scratch.buffer;
+        copy_info.dstBuffer = dst_resource->res.vk_buffer;
+        copy_info.regionCount = region_count;
+        copy_info.pRegions = regions;
+
+        d3d12_command_list_mark_copy_buffer_write(list, copy_info.dstBuffer, dst_base,
+                (height - 1) * row_pitch + tight_row_pitch, false);
+        VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
+
+        if (regions != stack_regions)
+            vkd3d_free(regions);
+    }
 
 cleanup_compute:
     if (src_view)
@@ -18041,7 +18118,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DiscardResource(d3d12_command_l
 }
 
 static void d3d12_command_list_resolve_binary_occlusion_queries(struct d3d12_command_list *list,
-        VkDeviceAddress src_va, VkDeviceAddress dst_va, uint32_t count);
+        VkDeviceAddress src_va, VkDeviceAddress dst_va, uint32_t count, VkAccessFlags2 dst_copy_access);
 
 static uint32_t vkd3d_query_lookup_entry_hash(const void *key)
 {
@@ -18163,11 +18240,44 @@ static void d3d12_command_list_execute_query_resolve(struct d3d12_command_list *
                 !!(entry->dst_buffer->flags & VKD3D_RESOURCE_RESERVED));
         VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
     }
+    else if (entry->dst_buffer->mem.flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS)
+    {
+        struct vkd3d_scratch_allocation scratch;
+        VkDeviceSize copy_size = entry->query_count * sizeof(uint64_t);
+
+        if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
+                VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE, copy_size, sizeof(uint64_t), ~0u, &scratch))
+        {
+            d3d12_command_list_mark_as_invalid(list, "Failed to allocate scratch memory for binary occlusion query resolve.\n");
+            return;
+        }
+
+        d3d12_command_list_resolve_binary_occlusion_queries(list,
+                entry->query_heap->va + entry->query_index * sizeof(uint64_t),
+                scratch.va, entry->query_count, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+        copy_region.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+        copy_region.pNext = NULL;
+        copy_region.srcOffset = scratch.offset;
+        copy_region.dstOffset = entry->dst_buffer->mem.offset + entry->dst_offset;
+        copy_region.size = copy_size;
+
+        copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
+        copy_info.pNext = NULL;
+        copy_info.srcBuffer = scratch.buffer;
+        copy_info.dstBuffer = entry->dst_buffer->res.vk_buffer;
+        copy_info.regionCount = 1;
+        copy_info.pRegions = &copy_region;
+
+        d3d12_command_list_mark_copy_buffer_write(list, copy_info.dstBuffer, copy_region.dstOffset, copy_region.size, false);
+        VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
+    }
     else
     {
         d3d12_command_list_resolve_binary_occlusion_queries(list,
                 entry->query_heap->va + entry->query_index * sizeof(uint64_t),
-                entry->dst_buffer->res.va + entry->dst_offset, entry->query_count);
+                entry->dst_buffer->res.va + entry->dst_offset, entry->query_count,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT);
     }
 }
 
@@ -18317,7 +18427,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_EndQuery(d3d12_command_list_ifa
 }
 
 static void d3d12_command_list_resolve_binary_occlusion_queries(struct d3d12_command_list *list,
-        VkDeviceAddress src_va, VkDeviceAddress dst_va, uint32_t count)
+        VkDeviceAddress src_va, VkDeviceAddress dst_va, uint32_t count, VkAccessFlags2 dst_copy_access)
 {
     const struct vkd3d_query_ops *query_ops = &list->device->meta_ops.query;
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
@@ -18366,7 +18476,7 @@ static void d3d12_command_list_resolve_binary_occlusion_queries(struct d3d12_com
     vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     vk_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
     vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    vk_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    vk_barrier.dstAccessMask = dst_copy_access;
 
     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
 }
