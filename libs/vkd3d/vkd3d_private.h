@@ -300,6 +300,7 @@ struct vkd3d_fence_worker
     pthread_cond_t cond;
     bool should_exit;
 
+    uint32_t pending_fence_callbacks;
     uint32_t enqueued_fence_count;
     struct vkd3d_waiting_fence *enqueued_fences;
     size_t enqueued_fences_size;
@@ -632,6 +633,7 @@ void d3d_destruction_notifier_notify(struct d3d_destruction_notifier *notifier);
 /* ID3D12Fence */
 struct d3d12_fence_value
 {
+    bool worker_ordered;
     uint64_t virtual_value;
     uint64_t update_count;
     VkSemaphore vk_semaphore;
@@ -698,6 +700,11 @@ struct d3d12_fence
 
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
+    uint64_t caller_retired_through;
+    uint64_t completion_serial;
+    VkSemaphore direct_interrupt;
+    uint64_t direct_interrupt_value;
+    struct d3d12_direct_wait *direct_wait;
 };
 
 static inline struct d3d12_fence *impl_from_ID3D12Fence1(ID3D12Fence1 *iface)

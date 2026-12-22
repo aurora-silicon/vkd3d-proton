@@ -583,6 +583,8 @@ static void vkd3d_waiting_fence_signal_fence(struct vkd3d_fence_worker *worker,
             ERR("Failed to signal D3D12 fence, hr %#x.\n", (int)hr);
     }
 
+    if (complete)
+        vkd3d_atomic_uint32_decrement(&worker->pending_fence_callbacks, vkd3d_memory_order_release);
     d3d12_fence_dec_ref(info->fence);
 }
 
@@ -913,6 +915,7 @@ static void d3d12_fence_destroy_vk_objects(struct d3d12_fence *fence)
     }
 
     vk_procs = &device->vk_procs;
+    VK_CALL(vkDestroySemaphore(device->vk_device, fence->direct_interrupt, NULL));
     VK_CALL(vkDestroySemaphore(device->vk_device, fence->timeline_semaphore, NULL));
     pthread_mutex_unlock(&fence->mutex);
 }
@@ -1006,7 +1009,39 @@ static HRESULT vkd3d_waiting_event_signal(struct d3d12_device *device, struct vk
     return hr;
 }
 
-static void d3d12_fence_signal_external_events_locked(struct d3d12_fence *fence, struct vkd3d_fence_worker *worker)
+/* Matches the interval used by the shared-fence worker. A failed interrupt
+ * signal cannot keep the caller inside a Vulkan wait indefinitely. */
+#define VKD3D_FENCE_WAIT_INTERVAL_NS UINT64_C(10000000)
+
+struct d3d12_direct_wait
+{
+    bool *latch;
+    uint64_t update_count;
+};
+
+static void d3d12_fence_interrupt_wait_locked(struct d3d12_fence *fence,
+        const struct vkd3d_waiting_event *event, uint64_t update_count)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &fence->device->vk_procs;
+    VkSemaphoreSignalInfo signal_info;
+    VkResult vr;
+
+    if (!fence->direct_wait || event->latch != fence->direct_wait->latch
+            || update_count == fence->direct_wait->update_count)
+        return;
+
+    memset(&signal_info, 0, sizeof(signal_info));
+    signal_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+    signal_info.semaphore = fence->direct_interrupt;
+    signal_info.value = fence->direct_interrupt_value + 1;
+    if ((vr = VK_CALL(vkSignalSemaphore(fence->device->vk_device, &signal_info))) == VK_SUCCESS)
+        fence->direct_interrupt_value++;
+    else
+        WARN("Failed to interrupt a direct fence wait, vr %d.\n", vr);
+}
+
+static void d3d12_fence_signal_external_events_locked(struct d3d12_fence *fence,
+        struct vkd3d_fence_worker *worker, uint64_t update_count)
 {
     bool signal_null_event_cond = false;
     unsigned int i, j;
@@ -1020,7 +1055,10 @@ static void d3d12_fence_signal_external_events_locked(struct d3d12_fence *fence,
             vkd3d_waiting_event_signal(fence->device, worker, current);
 
             if (!vkd3d_native_sync_handle_is_valid(current->handle))
+            {
+                d3d12_fence_interrupt_wait_locked(fence, current, update_count);
                 signal_null_event_cond = true;
+            }
         }
         else
         {
@@ -1214,8 +1252,9 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
         return hresult_from_errno(rc);
     }
 
+    ++fence->completion_serial;
     fence->virtual_value = value;
-    d3d12_fence_signal_external_events_locked(fence, NULL);
+    d3d12_fence_signal_external_events_locked(fence, NULL, 0);
     d3d12_fence_update_wait_tickets_locked(fence);
     d3d12_fence_update_pending_value_locked_and_broadcast(fence);
     pthread_mutex_unlock(&fence->mutex);
@@ -1223,13 +1262,20 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
 }
 
 static uint64_t d3d12_fence_add_pending_signal_locked(struct d3d12_fence *fence, uint64_t virtual_value,
-        const struct d3d12_command_queue *signalling_queue)
+        struct d3d12_command_queue *signalling_queue)
 {
     struct d3d12_fence_value *update;
     vkd3d_array_reserve((void**)&fence->pending_updates, &fence->pending_updates_size,
                         fence->pending_updates_count + 1, sizeof(*fence->pending_updates));
 
     update = &fence->pending_updates[fence->pending_updates_count++];
+    /* A Vulkan timeline wait cannot observe a prior D3D12 signal or a
+     * cross-queue ordering callback which still runs on this logical worker.
+     * Snapshot eligibility before enqueueing this signal. Submission order
+     * serializes all producers of callbacks for this queue. Failed callbacks
+     * leave their count outstanding, so later signals stay on the worker. */
+    update->worker_ordered = vkd3d_atomic_uint32_increment(
+            &signalling_queue->fence_worker.pending_fence_callbacks, vkd3d_memory_order_acquire) == 1;
     update->virtual_value = virtual_value;
     update->update_count = ++fence->update_count;
     update->vk_semaphore = signalling_queue->vkd3d_queue->submission_timeline;
@@ -1270,6 +1316,16 @@ uint64_t d3d12_fence_register_pending_gpu_wait(struct d3d12_fence *fence, uint64
     return ticket;
 }
 
+static void d3d12_fence_apply_update_locked(struct d3d12_fence *fence,
+        struct vkd3d_fence_worker *worker, size_t i)
+{
+    ++fence->completion_serial;
+    fence->virtual_value = fence->pending_updates[i].virtual_value;
+    d3d12_fence_signal_external_events_locked(fence, worker, fence->pending_updates[i].update_count);
+    d3d12_fence_update_wait_tickets_locked(fence);
+    fence->pending_updates[i] = fence->pending_updates[--fence->pending_updates_count];
+}
+
 static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_worker *worker, uint64_t update_count)
 {
     bool did_signal;
@@ -1280,6 +1336,12 @@ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_
     {
         ERR("Failed to lock mutex, error %d.\n", rc);
         return hresult_from_errno(rc);
+    }
+
+    if (update_count <= fence->caller_retired_through)
+    {
+        pthread_mutex_unlock(&fence->mutex);
+        return S_OK;
     }
 
     /* It's possible that we "jump" the signal update.
@@ -1294,10 +1356,7 @@ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_
     {
         if (update_count == fence->pending_updates[i].update_count)
         {
-            fence->virtual_value = fence->pending_updates[i].virtual_value;
-            d3d12_fence_signal_external_events_locked(fence, worker);
-            d3d12_fence_update_wait_tickets_locked(fence);
-            fence->pending_updates[i] = fence->pending_updates[--fence->pending_updates_count];
+            d3d12_fence_apply_update_locked(fence, worker, i);
             did_signal = true;
             break;
         }
@@ -1454,6 +1513,82 @@ static UINT64 STDMETHODCALLTYPE d3d12_fence_GetCompletedValue(d3d12_fence_iface 
     return completed_value;
 }
 
+/* Retiring only the oldest pending update makes the acknowledged ID a
+ * contiguous prefix. Virtual values themselves may still rewind. */
+static size_t d3d12_fence_oldest_same_timeline_locked(const struct d3d12_fence *fence)
+{
+    size_t i, oldest = 0;
+
+    if (!fence->pending_updates_count)
+        return SIZE_MAX;
+    for (i = 1; i < fence->pending_updates_count; ++i)
+    {
+        if (fence->pending_updates[i].vk_semaphore != fence->pending_updates[0].vk_semaphore)
+            return SIZE_MAX;
+        if (fence->pending_updates[i].update_count < fence->pending_updates[oldest].update_count)
+            oldest = i;
+    }
+    return oldest;
+}
+
+/* The caller has registered its ordinary latch before entering here. Racing
+ * CPU/queue signals can still satisfy that latch, even across a fence rewind. */
+static void d3d12_fence_wait_gpu_point_locked(struct d3d12_fence *fence, uint64_t value, bool *latch)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &fence->device->vk_procs;
+    struct d3d12_fence_value point;
+    VkSemaphoreWaitInfo wait_info;
+    struct d3d12_direct_wait direct;
+    VkSemaphore semaphores[2];
+    uint64_t values[2], completion_serial;
+    size_t oldest;
+    VkResult vr;
+
+    if (fence->event_count != 1 || fence->wait_tickets_count || fence->direct_wait
+            || fence->direct_interrupt_value == UINT64_MAX)
+        return;
+    oldest = d3d12_fence_oldest_same_timeline_locked(fence);
+    if (oldest == SIZE_MAX)
+        return;
+    point = fence->pending_updates[oldest];
+    completion_serial = fence->completion_serial;
+    if (!point.worker_ordered || point.virtual_value < value)
+        return;
+    if (!fence->direct_interrupt && FAILED(vkd3d_create_timeline_semaphore(fence->device, 0, false, &fence->direct_interrupt)))
+        return;
+
+    direct.latch = latch;
+    direct.update_count = point.update_count;
+    fence->direct_wait = &direct;
+    semaphores[0] = point.vk_semaphore;
+    semaphores[1] = fence->direct_interrupt;
+    values[0] = point.vk_semaphore_value;
+    values[1] = fence->direct_interrupt_value + 1;
+    memset(&wait_info, 0, sizeof(wait_info));
+    wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wait_info.flags = VK_SEMAPHORE_WAIT_ANY_BIT;
+    wait_info.semaphoreCount = ARRAY_SIZE(semaphores);
+    wait_info.pSemaphores = semaphores;
+    wait_info.pValues = values;
+
+    pthread_mutex_unlock(&fence->mutex);
+    vr = VK_CALL(vkWaitSemaphores(fence->device->vk_device, &wait_info, VKD3D_FENCE_WAIT_INTERVAL_NS));
+    pthread_mutex_lock(&fence->mutex);
+    fence->direct_wait = NULL;
+
+    /* The interrupt is signalled only for a satisfied latch. Otherwise a
+     * successful wait reached the queue point. Revalidate it under the mutex. */
+    if (vr == VK_SUCCESS && !*latch && fence->completion_serial == completion_serial
+            && fence->event_count == 1 && !fence->wait_tickets_count
+            && (oldest = d3d12_fence_oldest_same_timeline_locked(fence)) != SIZE_MAX
+            && fence->pending_updates[oldest].update_count == point.update_count)
+    {
+        fence->caller_retired_through = point.update_count;
+        d3d12_fence_apply_update_locked(fence, NULL, oldest);
+        d3d12_fence_update_pending_value_locked_and_broadcast(fence);
+    }
+}
+
 static HRESULT d3d12_fence_set_native_sync_handle_on_completion_explicit(struct d3d12_fence *fence,
         enum vkd3d_waiting_event_type wait_type, UINT64 value, vkd3d_native_sync_handle handle, uint32_t *payload)
 {
@@ -1506,6 +1641,8 @@ static HRESULT d3d12_fence_set_native_sync_handle_on_completion_explicit(struct 
     if (!vkd3d_native_sync_handle_is_valid(handle))
     {
         latch = false;
+        if (wait_type == VKD3D_WAITING_EVENT_SINGLE && !payload)
+            d3d12_fence_wait_gpu_point_locked(fence, value, &latch);
         while (!latch)
             pthread_cond_wait(&fence->null_event_cond, &fence->mutex);
     }
@@ -1889,7 +2026,7 @@ static void *vkd3d_shared_fence_worker_main(void *userdata)
         pthread_mutex_unlock(&fence->mutex);
 
         completed_value++;
-        vr = VK_CALL(vkWaitSemaphores(fence->device->vk_device, &wait_info, 10000000ull));
+        vr = VK_CALL(vkWaitSemaphores(fence->device->vk_device, &wait_info, VKD3D_FENCE_WAIT_INTERVAL_NS));
         if (vr != VK_SUCCESS && vr != VK_TIMEOUT)
         {
             ERR("Failed to wait for semaphore, error %d.\n", vr);
@@ -24972,6 +25109,7 @@ static void vkd3d_waiting_fence_ensure_signal_order(
         d3d12_fence_lock(fence);
         d3d12_fence_wait_until_signal_is_complete_locked(fence, info->update_count);
         d3d12_fence_unlock(fence);
+        vkd3d_atomic_uint32_decrement(&worker->pending_fence_callbacks, vkd3d_memory_order_release);
     }
 
     d3d12_fence_dec_ref(fence);
@@ -25016,6 +25154,7 @@ static void d3d12_command_queue_push_fence_waits_to_worker(struct d3d12_command_
         /* Consume the fence, we'll defer the decref. */
         fence_wait->fence = NULL;
 
+        vkd3d_atomic_uint32_increment(&worker->pending_fence_callbacks, vkd3d_memory_order_relaxed);
         if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(worker, &fence_info, &cookie)))
             ERR("Failed to enqueue timeline semaphore, hr %#x.\n", (int)hr);
     }
@@ -25245,6 +25384,7 @@ static void d3d12_command_queue_ensure_fence_signal_order(
     order_info->update_count = update_count;
     d3d12_fence_inc_ref(fence);
 
+    vkd3d_atomic_uint32_increment(&command_queue->fence_worker.pending_fence_callbacks, vkd3d_memory_order_relaxed);
     if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, NULL)))
         ERR("Failed to enqueue timeline semaphore, hr %#x.\n", (int)hr);
 }
