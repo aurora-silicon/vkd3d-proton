@@ -3071,3 +3071,160 @@ void test_buffer_feedback_edge_cases_dxil(void)
 {
     test_buffer_feedback_edge_cases(true);
 }
+
+void test_update_tile_mappings_duplicate_tiles(void)
+{
+    D3D12_TILED_RESOURCE_COORDINATE coords[5];
+    D3D12_TILE_REGION_SIZE region_sizes[5];
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options;
+    D3D12_TILE_RANGE_FLAGS range_flags[5];
+    UINT range_offsets[5], range_counts[5];
+    D3D12_RESOURCE_DESC resource_desc;
+    struct test_context_desc desc;
+    ID3D12Resource *placed, *upload, *readback;
+    ID3D12Resource *reserved, *large_reserved;
+    struct test_context context;
+    D3D12_HEAP_DESC heap_desc;
+    uint32_t *upload_data;
+    uint32_t *mapped;
+    ID3D12Heap *heap;
+    unsigned int i, t;
+    HRESULT hr;
+
+    static const uint32_t tile_patterns[4] = { 0x11110000u, 0x22220001u, 0x33330002u, 0x44440003u };
+    static const UINT64 tile_size = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_pipeline = true;
+    desc.no_render_target = true;
+    desc.no_root_signature = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    hr = ID3D12Device_CheckFeatureSupport(context.device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+    ok(hr == S_OK, "Failed to check feature support, hr %#x.\n", (int)hr);
+    if (!options.TiledResourcesTier)
+    {
+        skip("Tiled resources not supported by device.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    memset(&heap_desc, 0, sizeof(heap_desc));
+    heap_desc.SizeInBytes = 4 * tile_size;
+    heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    hr = ID3D12Device_CreateHeap(context.device, &heap_desc, &IID_ID3D12Heap, (void **)&heap);
+    ok(hr == S_OK, "Failed to create tile heap, hr %#x.\n", (int)hr);
+
+    memset(&resource_desc, 0, sizeof(resource_desc));
+    resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    resource_desc.Width = 4 * tile_size;
+    resource_desc.Height = 1;
+    resource_desc.DepthOrArraySize = 1;
+    resource_desc.MipLevels = 1;
+    resource_desc.Format = DXGI_FORMAT_UNKNOWN;
+    resource_desc.SampleDesc.Count = 1;
+    resource_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    hr = ID3D12Device_CreatePlacedResource(context.device, heap, 0, &resource_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&placed);
+    ok(hr == S_OK, "Failed to create placed buffer, hr %#x.\n", (int)hr);
+
+    upload_data = malloc(4 * tile_size);
+    ok(upload_data != NULL, "Failed to allocate upload data.\n");
+    for (t = 0; t < 4; t++)
+        for (i = 0; i < tile_size / sizeof(uint32_t); i++)
+            upload_data[t * (tile_size / sizeof(uint32_t)) + i] = tile_patterns[t];
+
+    upload = create_upload_buffer(context.device, 4 * tile_size, upload_data);
+    free(upload_data);
+
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.list, placed, 0, upload, 0, 4 * tile_size);
+    transition_resource_state(context.list, placed, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list, hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+    reset_command_list(context.list, context.allocator);
+
+    resource_desc.Width = 8 * tile_size;
+    hr = ID3D12Device_CreateReservedResource(context.device, &resource_desc,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, NULL, &IID_ID3D12Resource, (void **)&reserved);
+    ok(hr == S_OK, "Failed to create reserved buffer, hr %#x.\n", (int)hr);
+
+    /* Non-monotonic and duplicate tile mappings in one call: each tile must keep its last mapping.
+     * tile 2 -> heap 0, tile 0 -> heap 1, tile 2 -> heap 3, tile 1 -> heap 2, tile 0 -> heap 0. */
+    memset(coords, 0, sizeof(coords));
+    memset(region_sizes, 0, sizeof(region_sizes));
+    coords[0].X = 2; range_offsets[0] = 0;
+    coords[1].X = 0; range_offsets[1] = 1;
+    coords[2].X = 2; range_offsets[2] = 3;
+    coords[3].X = 1; range_offsets[3] = 2;
+    coords[4].X = 0; range_offsets[4] = 0;
+    for (i = 0; i < 5; i++)
+    {
+        region_sizes[i].NumTiles = 1;
+        range_flags[i] = D3D12_TILE_RANGE_FLAG_NONE;
+        range_counts[i] = 1;
+    }
+
+    ID3D12CommandQueue_UpdateTileMappings(context.queue, reserved, 5, coords, region_sizes,
+            heap, 5, range_flags, range_offsets, range_counts, D3D12_TILE_MAPPING_FLAG_NONE);
+
+    readback = create_readback_buffer(context.device, 3 * tile_size);
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.list, readback, 0, reserved, 0, 3 * tile_size);
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list, hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+
+    mapped = NULL;
+    hr = ID3D12Resource_Map(readback, 0, NULL, (void **)&mapped);
+    ok(hr == S_OK, "Failed to map readback buffer, hr %#x.\n", (int)hr);
+    ok(mapped[0] == tile_patterns[0], "Tile 0: got %#x, expected %#x.\n", mapped[0], tile_patterns[0]);
+    ok(mapped[tile_size / sizeof(uint32_t)] == tile_patterns[2],
+            "Tile 1: got %#x, expected %#x.\n", mapped[tile_size / sizeof(uint32_t)], tile_patterns[2]);
+    ok(mapped[2 * (tile_size / sizeof(uint32_t))] == tile_patterns[3],
+            "Tile 2: got %#x, expected %#x.\n", mapped[2 * (tile_size / sizeof(uint32_t))], tile_patterns[3]);
+    ID3D12Resource_Unmap(readback, 0, NULL);
+
+    /* Single-tile update on a large (1 GiB, 16384-tile) reserved buffer (monotonic fast path). */
+    reset_command_list(context.list, context.allocator);
+    resource_desc.Width = (UINT64)16384 * tile_size;
+    hr = ID3D12Device_CreateReservedResource(context.device, &resource_desc,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, NULL, &IID_ID3D12Resource, (void **)&large_reserved);
+    ok(hr == S_OK, "Failed to create large reserved buffer, hr %#x.\n", (int)hr);
+
+    memset(&coords[0], 0, sizeof(coords[0]));
+    memset(&region_sizes[0], 0, sizeof(region_sizes[0]));
+    coords[0].X = 12345;
+    region_sizes[0].NumTiles = 1;
+    range_flags[0] = D3D12_TILE_RANGE_FLAG_NONE;
+    range_offsets[0] = 1;
+    range_counts[0] = 1;
+    ID3D12CommandQueue_UpdateTileMappings(context.queue, large_reserved, 1, &coords[0], &region_sizes[0],
+            heap, 1, &range_flags[0], &range_offsets[0], &range_counts[0], D3D12_TILE_MAPPING_FLAG_NONE);
+
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.list, readback, 0,
+            large_reserved, (UINT64)12345 * tile_size, tile_size);
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list, hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+
+    mapped = NULL;
+    hr = ID3D12Resource_Map(readback, 0, NULL, (void **)&mapped);
+    ok(hr == S_OK, "Failed to map readback buffer, hr %#x.\n", (int)hr);
+    ok(mapped[0] == tile_patterns[1], "Large reserved tile 12345: got %#x, expected %#x.\n",
+            mapped[0], tile_patterns[1]);
+    ID3D12Resource_Unmap(readback, 0, NULL);
+
+    ID3D12Resource_Release(large_reserved);
+    ID3D12Resource_Release(readback);
+    ID3D12Resource_Release(reserved);
+    ID3D12Resource_Release(upload);
+    ID3D12Resource_Release(placed);
+    ID3D12Heap_Release(heap);
+    destroy_test_context(&context);
+}

@@ -1110,6 +1110,15 @@ static inline struct d3d12_heap *impl_from_ID3D12Heap(ID3D12Heap *iface)
     return impl_from_ID3D12Heap1((ID3D12Heap1 *)iface);
 }
 
+/* NULL when the pageable object is not a heap of ours. */
+static inline struct d3d12_heap *unsafe_impl_from_ID3D12Pageable_heap(ID3D12Pageable *iface)
+{
+    extern CONST_VTBL struct ID3D12Heap1Vtbl d3d12_heap_vtbl;
+    if (!iface || iface->lpVtbl != (const void *)&d3d12_heap_vtbl)
+        return NULL;
+    return impl_from_ID3D12Heap((ID3D12Heap *)iface);
+}
+
 enum vkd3d_resource_flag
 {
     VKD3D_RESOURCE_COMMITTED              = (1u << 0),
@@ -1333,6 +1342,15 @@ static inline struct d3d12_resource *impl_from_ID3D12Resource2(ID3D12Resource2 *
 static inline struct d3d12_resource *impl_from_ID3D12Resource(ID3D12Resource *iface)
 {
     return impl_from_ID3D12Resource2((ID3D12Resource2 *)iface);
+}
+
+/* NULL when the pageable object is not a resource of ours. */
+static inline struct d3d12_resource *unsafe_impl_from_ID3D12Pageable_resource(ID3D12Pageable *iface)
+{
+    extern CONST_VTBL struct ID3D12Resource2Vtbl d3d12_resource_vtbl;
+    if (!iface || iface->lpVtbl != (const void *)&d3d12_resource_vtbl)
+        return NULL;
+    return impl_from_ID3D12Resource((ID3D12Resource *)iface);
 }
 
 HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
@@ -2460,6 +2478,8 @@ struct d3d12_pipeline_state
     bool root_signature_compat_hash_is_dxbc_derived;
     bool pso_is_loaded_from_cached_blob;
     bool pso_is_fully_dynamic;
+    bool require_cached_pso_hit;
+    bool cached_pso_compile_required;
 
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
@@ -2755,7 +2775,8 @@ HRESULT d3d12_pipeline_library_create(struct d3d12_device *device, const void *b
 VkResult vkd3d_create_pipeline_cache(struct d3d12_device *device,
         size_t size, const void *data, VkPipelineCache *cache);
 HRESULT vkd3d_create_pipeline_cache_from_d3d12_desc(struct d3d12_device *device,
-        const struct d3d12_cached_pipeline_state *state, VkPipelineCache *cache);
+        const struct d3d12_cached_pipeline_state *state, VkPipelineCache *cache,
+        bool *has_pipeline_cache_data);
 HRESULT vkd3d_get_cached_spirv_code_from_d3d12_desc(
         const struct d3d12_cached_pipeline_state *state,
         VkShaderStageFlagBits stage,

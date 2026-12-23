@@ -10653,7 +10653,7 @@ static void d3d12_command_list_check_and_resolve_pending_transfer_image_write(st
 {
     if (d3d12_command_list_check_pending_transfer_image_write(list, vk_image, subresource_index, offset, extent))
     {
-        d3d12_command_list_debug_mark_label(list, "Transfer WAW (image)", 0.8f, 1.0f, 0.8f, 1.0f);
+        d3d12_command_list_debug_mark_label(list, "Transfer WAW/RAW (image)", 0.8f, 1.0f, 0.8f, 1.0f);
         d3d12_command_list_merge_copy_tracking(list, barriers);
     }
 }
@@ -10716,17 +10716,20 @@ static void d3d12_command_list_before_copy_texture_region(struct d3d12_command_l
                 dst_resource->res.vk_image, info->dst.SubresourceIndex,
                 info->copy.image.dstOffset, info->copy.image.extent);
 
-        /* If we did COPY_DEST -> RESOURCE barrier and elided it,
-         * it's possible the game might have relied on COPY_SOURCE being valid to use anyway.
-         * In most cases, it would "just work", but if we skip the barrier entirely, bad things happen
-         * in multiple games sharing the War Thunder engine.
-         * If we're in this limbo state, check hazards for source images as well to catch it. */
-        if (list->transfer_batch.read_after_write_hazard_stages)
-        {
-            d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, batch,
-                    src_resource->res.vk_image, info->src.SubresourceIndex,
-                    info->copy.image.srcOffset, info->copy.image.extent);
-        }
+        /* Apps may read a copy destination as COPY_SOURCE without a COPY_DEST -> COPY_SOURCE barrier,
+         * e.g. after an elided COPY_DEST -> RESOURCE barrier (War Thunder engine), or through COMMON promotion.
+         * Vulkan does not order the two copies, so resolve RAW hazards on the source too.
+         * Transfer barriers drop the tracking, so this only triggers when such a barrier is missing. */
+        d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, batch,
+                src_resource->res.vk_image, info->src.SubresourceIndex,
+                info->copy.image.srcOffset, info->copy.image.extent);
+    }
+    else if (info->batch_type == VKD3D_BATCH_TYPE_COPY_IMAGE_TO_BUFFER)
+    {
+        /* RAW hazard on the source, see above. */
+        d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, batch,
+                src_resource->res.vk_image, info->src.SubresourceIndex,
+                info->copy.buffer_image.imageOffset, info->copy.buffer_image.imageExtent);
     }
 
     if (info->batch_type == VKD3D_BATCH_TYPE_COPY_IMAGE_TO_BUFFER)
@@ -11210,8 +11213,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
                                 other_info->copy.image.dstOffset,
                                 other_info->copy.image.extent);
 
-                    /* See rationale in d3d12_command_list_before_copy_texture_region. */
-                    if (!alias && list->transfer_batch.read_after_write_hazard_stages)
+                    /* RAW hazard, see d3d12_command_list_before_copy_texture_region. */
+                    if (!alias)
                     {
                         alias = vk_image_copy_subresource_overlaps(
                                     copy_info.src.pResource, &copy_info.copy.image.srcSubresource,
@@ -11395,12 +11398,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
                     d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &barriers,
                             dst_resource->res.vk_image, UINT32_MAX, offset, extent);
 
-                    /* See rationale in d3d12_command_list_before_copy_texture_region. */
-                    if (list->transfer_batch.read_after_write_hazard_stages)
-                    {
-                        d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &barriers,
-                                src_resource->res.vk_image, UINT32_MAX, offset, extent);
-                    }
+                    /* RAW hazard, see d3d12_command_list_before_copy_texture_region. */
+                    d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &barriers,
+                            src_resource->res.vk_image, UINT32_MAX, offset, extent);
                 }
 
                 d3d12_command_list_copy_image_transition_images(list, &barriers, dst_resource, dst_resource->format,
@@ -11616,7 +11616,8 @@ static void d3d12_command_list_end_transfer_batch(struct d3d12_command_list *lis
                  * or all resources should have proper barriers. */
                 d3d12_command_list_barrier_batch_add_global_transition(list, &barriers,
                         list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                        list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                        list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT,
+                        VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 d3d12_command_list_debug_mark_label(list, "Transfer WAW (lost tracking)", 0.8f, 1.0f, 0.8f, 1.0f);
                 d3d12_command_list_reset_transfer_waw_tracking(list);
             }
@@ -13837,7 +13838,7 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
      * we should just resolve that while we're at it. */
     d3d12_command_list_barrier_batch_add_global_transition(list, batch,
             list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
     if (list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_COPY_BIT)
     {
@@ -23852,6 +23853,73 @@ static unsigned int vkd3d_get_tile_index_from_region(const struct d3d12_sparse_i
     return tile_index < sparse->tile_count ? tile_index : VKD3D_INVALID_TILE_INDEX;
 }
 
+struct vkd3d_sparse_bind_order
+{
+    uint32_t tile;
+    uint32_t index;
+};
+
+static int vkd3d_sparse_bind_order_compare(const void *a, const void *b)
+{
+    const struct vkd3d_sparse_bind_order *x = a, *y = b;
+
+    if (x->tile != y->tile)
+        return x->tile < y->tile ? -1 : 1;
+    return x->index < y->index ? -1 : (x->index > y->index);
+}
+
+/* An application may map one tile more than once in a call: the last mapping
+ * counts, in the place of the first. Works on the call's own binds, so the
+ * cost follows what the call maps rather than the size of the resource. */
+static bool vkd3d_sparse_binds_keep_last(struct vkd3d_sparse_memory_bind *binds, unsigned int *count)
+{
+    struct vkd3d_sparse_bind_order *order;
+    unsigned int i, j, k, n = *count;
+
+    for (i = 1; i < n; i++)
+        if (binds[i].dst_tile <= binds[i - 1].dst_tile)
+            break;
+
+    /* Tiles in rising order: none twice. */
+    if (i >= n)
+        return true;
+
+    if (!(order = vkd3d_malloc(n * sizeof(*order))))
+        return false;
+
+    for (i = 0; i < n; i++)
+    {
+        order[i].tile = binds[i].dst_tile;
+        order[i].index = i;
+    }
+
+    qsort(order, n, sizeof(*order), vkd3d_sparse_bind_order_compare);
+
+    for (i = 0; i < n; i = j)
+    {
+        for (j = i + 1; j < n && order[j].tile == order[i].tile; j++)
+            ;
+
+        if (j - i > 1)
+        {
+            binds[order[i].index] = binds[order[j - 1].index];
+            for (k = i + 1; k < j; k++)
+                binds[order[k].index].dst_tile = VKD3D_INVALID_TILE_INDEX;
+        }
+    }
+
+    vkd3d_free(order);
+
+    for (i = j = 0; i < n; i++)
+    {
+        if (binds[i].dst_tile != VKD3D_INVALID_TILE_INDEX)
+            binds[j++] = binds[i];
+    }
+
+    *count = j;
+    return true;
+}
+
 VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueue *iface,
         ID3D12Resource *resource, UINT region_count, const D3D12_TILED_RESOURCE_COORDINATE *region_coords,
         const D3D12_TILE_REGION_SIZE *region_sizes, ID3D12Heap *heap, UINT range_count,
@@ -23872,8 +23940,6 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     UINT range_size, range_offset;
     size_t bind_infos_size = 0;
     VkDeviceSize heap_offset;
-    uint32_t *bound_tiles;
-    unsigned int i;
 
     TRACE("iface %p, resource %p, region_count %u, region_coords %p, "
             "region_sizes %p, heap %p, range_count %u, range_flags %p, heap_range_offsets %p, "
@@ -23923,15 +23989,6 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     range_size = ~0u;
     range_offset = 0;
 
-    if (!(bound_tiles = vkd3d_calloc(sparse->tile_count, sizeof(*bound_tiles))))
-    {
-        ERR("Failed to allocate tile mapping table.\n");
-        return;
-    }
-
-    for (i = 0; i < sparse->tile_count; i++)
-        bound_tiles[i] = VKD3D_INVALID_TILE_INDEX;
-
     while (region_idx < region_count && range_idx < range_count)
     {
         if (range_tile == 0)
@@ -23970,24 +24027,14 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
 
             if (tile_index != VKD3D_INVALID_TILE_INDEX)
             {
-                if (bound_tiles[tile_index] == VKD3D_INVALID_TILE_INDEX)
+                if (!vkd3d_array_reserve((void **)&sub.bind_sparse.bind_infos, &bind_infos_size,
+                        sub.bind_sparse.bind_count + 1, sizeof(*sub.bind_sparse.bind_infos)))
                 {
-                    if (!vkd3d_array_reserve((void **)&sub.bind_sparse.bind_infos, &bind_infos_size,
-                            sub.bind_sparse.bind_count + 1, sizeof(*sub.bind_sparse.bind_infos)))
-                    {
-                        ERR("Failed to allocate bind info array.\n");
-                        goto fail;
-                    }
-
-                    bound_tiles[tile_index] = sub.bind_sparse.bind_count;
-                    bind = &sub.bind_sparse.bind_infos[sub.bind_sparse.bind_count++];
-                }
-                else
-                {
-                    /* App binds the same tile multiple times, use last binding. */
-                    bind = &sub.bind_sparse.bind_infos[bound_tiles[tile_index]];
+                    ERR("Failed to allocate bind info array.\n");
+                    goto fail;
                 }
 
+                bind = &sub.bind_sparse.bind_infos[sub.bind_sparse.bind_count++];
                 bind->dst_tile = tile_index;
                 bind->src_tile = 0;
 
@@ -24036,14 +24083,17 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     if (sub.bind_sparse.bind_count == 0)
         goto fail;
 
-    vkd3d_free(bound_tiles);
+    if (!vkd3d_sparse_binds_keep_last(sub.bind_sparse.bind_infos, &sub.bind_sparse.bind_count))
+    {
+        ERR("Failed to allocate bind order array.\n");
+        goto fail;
+    }
 
     d3d12_resource_incref(res);
     d3d12_command_queue_add_submission(command_queue, &sub);
     return;
 
 fail:
-    vkd3d_free(bound_tiles);
     vkd3d_free(sub.bind_sparse.bind_infos);
 }
 
