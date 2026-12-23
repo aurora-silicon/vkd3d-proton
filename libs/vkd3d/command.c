@@ -6322,6 +6322,7 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
                 *stages |= queue_shader_stages;
                 *access |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
                 if ((vk_queue_flags & VK_QUEUE_COMPUTE_BIT) &&
+                        (!resource || d3d12_resource_is_buffer(resource)) &&
                         d3d12_device_supports_ray_tracing_tier_1_0(device))
                 {
                     /* UNORDERED_ACCESS state is also used for scratch buffers.
@@ -14414,6 +14415,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                  * Don't need to add more dstStages since it's already done by the commands above anyway. */
                 d3d12_command_list_consume_clear_uav_global_barrier(&list->cmd.clear_uav, &vk_memory_barrier, 0);
                 list->cmd.clear_uav.has_visible_clear_stage = false;
+
+                if (preserve_resource && !d3d12_resource_is_acceleration_structure(preserve_resource) &&
+                        (vk_memory_barrier.dstStageMask & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR))
+                {
+                    /* This is only here for scratch buffers. Shaders cannot access an RTAS through this resource,
+                     * so don't make them wait for one. */
+                    d3d12_command_list_barrier_batch_add_global_transition(list, &batch,
+                            vk_memory_barrier.srcStageMask, vk_memory_barrier.srcAccessMask,
+                            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, vk_memory_barrier.dstAccessMask);
+                    vk_memory_barrier.dstStageMask &= ~VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                    vk_memory_barrier.dstAccessMask &= ~(VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+                }
 
                 d3d12_command_list_barrier_batch_add_global_transition(list, &batch,
                         vk_memory_barrier.srcStageMask, vk_memory_barrier.srcAccessMask,
