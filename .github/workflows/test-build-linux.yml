@@ -1,6 +1,19 @@
 name: Test Builds on Linux
 
-on: [push, pull_request, workflow_dispatch]
+# A pull request builds through its own event. Without the branch filter, every
+# commit pushed to one was built a second time for the push.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CCACHE_DIR: /var/cache/ccache
+  CCACHE_MAXSIZE: 500M
+  CCACHE_COMPILERCHECK: content
+  CCACHE_NOHASHDIR: 1
+  CCACHE_SLOPPINESS: time_macros,file_macro,locale,pch_defines,include_file_ctime,include_file_mtime
 
 jobs:
   build-set-linux:
@@ -9,7 +22,16 @@ jobs:
 
     steps:
     - name: Install dependencies
-      run: pacman -Syu --needed --noconfirm git meson mingw-w64-gcc clang glslang wine xcb-util xcb-util-keysyms xcb-util-wm
+      run: |
+        pacman -Syu --needed --noconfirm git meson mingw-w64-gcc clang glslang wine xcb-util xcb-util-keysyms xcb-util-wm ccache
+        # Meson runs the compilers its cross files name; these links put ccache in front.
+        mkdir -p /opt/ccache "$CCACHE_DIR"
+        for compiler in gcc g++ clang clang++ x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ \
+            i686-w64-mingw32-gcc i686-w64-mingw32-g++; do
+          ln -s /usr/bin/ccache "/opt/ccache/$compiler"
+        done
+        echo /opt/ccache >> "$GITHUB_PATH"
+        echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
     
     - name: Checkout code
       uses: actions/checkout@v7
@@ -19,6 +41,14 @@ jobs:
     - name: Setup problem matcher
       uses: misyltoad/gcc-problem-matcher@v3
       
+    # Only main saves the compiler cache; pull requests start from main's newest.
+    - name: Restore the compiler cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: /var/cache/ccache
+        key: ccache-linux-v1-${{ github.run_id }}
+        restore-keys: ccache-linux-v1-
+
     - name: Build MinGW x86
       run: |
         meson setup -Denable_tests=True -Denable_extras=True --cross-file=build-win32.txt --buildtype release build-mingw-x86
@@ -50,3 +80,14 @@ jobs:
         export CXX="clang++"
         meson setup -Denable_tests=True -Denable_extras=True --buildtype release build-native-clang-x64
         ninja -C build-native-clang-x64
+
+    - name: Show the compiler cache's use
+      # The counters are part of the cache: clear them, so that each run shows its own.
+      run: ccache --show-stats --zero-stats
+
+    - name: Save the compiler cache
+      if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: /var/cache/ccache
+        key: ccache-linux-v1-${{ github.run_id }}
