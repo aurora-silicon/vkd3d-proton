@@ -5144,11 +5144,13 @@ void test_large_heap(void)
     resource_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     resource_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
+    vkd3d_mute_validation_message("06409", "Global buffer may exceed max buffer size");
     for (i = 0; i < SECTION_COUNT; i++)
     {
         hr = ID3D12Device_CreatePlacedResource(context.device, heap, SECTION_SIZE * i, &resource_desc, D3D12_RESOURCE_STATE_COPY_SOURCE, NULL, &IID_ID3D12Resource, (void**)&placed_buffers[i]);
         ok(hr == S_OK, "Failed to create placed buffer, hr %#x.\n", (int)hr);
     }
+    vkd3d_unmute_validation_message("06409");
 
     /* Create large placed buffer covering the entire heap */
     resource_desc.Width = heap_desc.SizeInBytes;
@@ -6503,6 +6505,293 @@ void test_suballocate_va_alignment(void)
 
         for (i = 0; i < tests[test_index].heap_count; i++)
             ID3D12Heap_Release(heaps[i]);
+    }
+
+    destroy_test_context(&context);
+}
+
+struct lazy_heap_placed_thread_data
+{
+    ID3D12Device *device;
+    ID3D12Heap *heap;
+    UINT64 offset;
+    ID3D12Resource *resource;
+    HRESULT hr;
+};
+
+static void lazy_heap_placed_thread(void *userdata)
+{
+    struct lazy_heap_placed_thread_data *data = userdata;
+    D3D12_RESOURCE_DESC desc;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    data->hr = ID3D12Device_CreatePlacedResource(data->device, data->heap, data->offset,
+            &desc, D3D12_RESOURCE_STATE_COPY_SOURCE, NULL,
+            &IID_ID3D12Resource, (void **)&data->resource);
+}
+
+void test_lazy_heap_global_buffer(void)
+{
+    const UINT64 tile_size = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    const UINT64 heap_size = 4ull << 20;
+    struct lazy_heap_placed_thread_data thread_data[4];
+    ID3D12Resource *tile_only_buf, *mixed_tiled_buf;
+    ID3D12Resource *upload_buf, *placed_tex, *placed_buf;
+    ID3D12Heap *tile_only_heap, *mixed_heap, *tier2_heap;
+    D3D12_TILED_RESOURCE_COORDINATE tile_coord;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options;
+    D3D12_RESOURCE_BARRIER aliasing_barrier;
+    D3D12_TILE_REGION_SIZE region_size;
+    D3D12_RESOURCE_DESC resource_desc;
+    struct test_context_desc desc;
+    struct resource_readback rb;
+    struct test_context context;
+    D3D12_HEAP_DESC heap_desc;
+    UINT range_offset, range_count;
+    HANDLE threads[4];
+    uint32_t data[4];
+    unsigned int i;
+    HRESULT hr;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_render_target = true;
+    desc.no_pipeline = true;
+    desc.no_root_signature = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    memset(&options, 0, sizeof(options));
+    ID3D12Device_CheckFeatureSupport(context.device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+
+    if (!options.TiledResourcesTier)
+    {
+        skip("Tiled resources not supported by device.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    /* 1. Pure tile-only >= 2 MiB ALLOW_ONLY_BUFFERS heap: verify zero-init and read/write
+     * without ever creating a placed resource on the heap. */
+    memset(&heap_desc, 0, sizeof(heap_desc));
+    heap_desc.SizeInBytes = heap_size;
+    heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap_desc.Alignment = tile_size;
+    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+
+    hr = ID3D12Device_CreateHeap(context.device, &heap_desc, &IID_ID3D12Heap, (void **)&tile_only_heap);
+    ok(hr == S_OK, "Failed to create tile-only heap, hr %#x.\n", (int)hr);
+
+    memset(&resource_desc, 0, sizeof(resource_desc));
+    resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    resource_desc.Width = tile_size;
+    resource_desc.Height = 1;
+    resource_desc.DepthOrArraySize = 1;
+    resource_desc.MipLevels = 1;
+    resource_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    resource_desc.SampleDesc.Count = 1;
+    resource_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    hr = ID3D12Device_CreateReservedResource(context.device, &resource_desc,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, NULL, &IID_ID3D12Resource, (void **)&tile_only_buf);
+    ok(hr == S_OK, "Failed to create reserved buffer, hr %#x.\n", (int)hr);
+
+    memset(&tile_coord, 0, sizeof(tile_coord));
+    memset(&region_size, 0, sizeof(region_size));
+    region_size.NumTiles = 1;
+    range_offset = 0;
+    range_count = 1;
+
+    ID3D12CommandQueue_UpdateTileMappings(context.queue, tile_only_buf, 1, &tile_coord, &region_size,
+            tile_only_heap, 1, NULL, &range_offset, &range_count, D3D12_TILE_MAPPING_FLAG_NONE);
+
+    get_buffer_readback_with_command_list(tile_only_buf, DXGI_FORMAT_R32_UINT, &rb,
+            context.queue, context.list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 0, "Expected zeroed tile, got %#x.\n",
+            get_readback_uint(&rb, 0, 0, 0));
+    release_resource_readback(&rb);
+    reset_command_list(context.list, context.allocator);
+
+    data[0] = 0x12345678u;
+    upload_buf = create_upload_buffer(context.device, sizeof(data), data);
+    transition_resource_state(context.list, tile_only_buf,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.list, tile_only_buf, 0, upload_buf, 0, sizeof(uint32_t));
+    transition_resource_state(context.list, tile_only_buf,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(tile_only_buf, DXGI_FORMAT_R32_UINT, &rb,
+            context.queue, context.list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 0x12345678u, "Got %#x, expected 0x12345678.\n",
+            get_readback_uint(&rb, 0, 0, 0));
+    release_resource_readback(&rb);
+    reset_command_list(context.list, context.allocator);
+
+    ID3D12Resource_Release(upload_buf);
+    ID3D12Resource_Release(tile_only_buf);
+    ID3D12Heap_Release(tile_only_heap);
+
+    /* 2. Mixed tile-then-placed-buffer heap with concurrent CreatePlacedResource calls. */
+    hr = ID3D12Device_CreateHeap(context.device, &heap_desc, &IID_ID3D12Heap, (void **)&mixed_heap);
+    ok(hr == S_OK, "Failed to create mixed heap, hr %#x.\n", (int)hr);
+
+    resource_desc.Width = 4 * tile_size;
+    hr = ID3D12Device_CreateReservedResource(context.device, &resource_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&mixed_tiled_buf);
+    ok(hr == S_OK, "Failed to create mixed reserved buffer, hr %#x.\n", (int)hr);
+
+    region_size.NumTiles = 4;
+    range_offset = 0;
+    range_count = 4;
+    ID3D12CommandQueue_UpdateTileMappings(context.queue, mixed_tiled_buf, 1, &tile_coord, &region_size,
+            mixed_heap, 1, NULL, &range_offset, &range_count, D3D12_TILE_MAPPING_FLAG_NONE);
+
+    for (i = 0; i < 4; i++)
+        data[i] = 0xa5000000u + i;
+    upload_buf = create_upload_buffer(context.device, sizeof(data), data);
+    for (i = 0; i < 4; i++)
+        ID3D12GraphicsCommandList_CopyBufferRegion(context.list, mixed_tiled_buf, i * tile_size,
+                upload_buf, i * sizeof(uint32_t), sizeof(uint32_t));
+    transition_resource_state(context.list, mixed_tiled_buf,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list, hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+    reset_command_list(context.list, context.allocator);
+    ID3D12Resource_Release(upload_buf);
+
+    /* Concurrently materialize the heap's lazy global buffer from 4 threads. */
+    for (i = 0; i < 4; i++)
+    {
+        thread_data[i].device = context.device;
+        thread_data[i].heap = mixed_heap;
+        thread_data[i].offset = i * tile_size;
+        thread_data[i].resource = NULL;
+        thread_data[i].hr = E_FAIL;
+        threads[i] = create_thread(lazy_heap_placed_thread, &thread_data[i]);
+    }
+    for (i = 0; i < 4; i++)
+    {
+        ok(join_thread(threads[i]), "Failed to join thread %u.\n", i);
+        ok(thread_data[i].hr == S_OK, "Thread %u failed CreatePlacedResource, hr %#x.\n",
+                i, (int)thread_data[i].hr);
+    }
+
+    if (thread_data[0].resource)
+    {
+        D3D12_GPU_VIRTUAL_ADDRESS base_va = ID3D12Resource_GetGPUVirtualAddress(thread_data[0].resource);
+        ok(base_va != 0 && (base_va % tile_size) == 0, "Unexpected base VA 0x%"PRIx64".\n", base_va);
+        for (i = 0; i < 4; i++)
+        {
+            D3D12_GPU_VIRTUAL_ADDRESS va = ID3D12Resource_GetGPUVirtualAddress(thread_data[i].resource);
+            ok(va == base_va + i * tile_size, "Tile %u VA 0x%"PRIx64", expected 0x%"PRIx64".\n",
+                    i, va, base_va + i * tile_size);
+
+            get_buffer_readback_with_command_list(thread_data[i].resource, DXGI_FORMAT_R32_UINT, &rb,
+                    context.queue, context.list);
+            ok(get_readback_uint(&rb, 0, 0, 0) == 0xa5000000u + i,
+                    "Placed buffer %u got %#x, expected %#x.\n",
+                    i, get_readback_uint(&rb, 0, 0, 0), 0xa5000000u + i);
+            release_resource_readback(&rb);
+            reset_command_list(context.list, context.allocator);
+        }
+
+        /* Write via placed buffers and verify reserved buffer observes aliased writes. */
+        for (i = 0; i < 4; i++)
+            data[i] = 0xdead0000u + i;
+        upload_buf = create_upload_buffer(context.device, sizeof(data), data);
+
+        memset(&aliasing_barrier, 0, sizeof(aliasing_barrier));
+        aliasing_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+
+        for (i = 0; i < 4; i++)
+        {
+            transition_resource_state(context.list, thread_data[i].resource,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            ID3D12GraphicsCommandList_CopyBufferRegion(context.list, thread_data[i].resource, 0,
+                    upload_buf, i * sizeof(uint32_t), sizeof(uint32_t));
+            transition_resource_state(context.list, thread_data[i].resource,
+                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+        ID3D12GraphicsCommandList_ResourceBarrier(context.list, 1, &aliasing_barrier);
+
+        get_buffer_readback_with_command_list(mixed_tiled_buf, DXGI_FORMAT_R32_UINT, &rb,
+                context.queue, context.list);
+        for (i = 0; i < 4; i++)
+        {
+            uint32_t got = get_readback_uint(&rb, (i * tile_size) / sizeof(uint32_t), 0, 0);
+            ok(got == 0xdead0000u + i, "Reserved tile %u got %#x, expected %#x.\n",
+                    i, got, 0xdead0000u + i);
+        }
+        release_resource_readback(&rb);
+        reset_command_list(context.list, context.allocator);
+        ID3D12Resource_Release(upload_buf);
+    }
+
+    for (i = 0; i < 4; i++)
+        if (thread_data[i].resource)
+            ID3D12Resource_Release(thread_data[i].resource);
+    ID3D12Resource_Release(mixed_tiled_buf);
+    ID3D12Heap_Release(mixed_heap);
+
+    /* 3. Tier 2 ALLOW_ALL_BUFFERS_AND_TEXTURES heap: placed texture first, then placed buffer. */
+    if (options.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2)
+    {
+        heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES;
+        hr = ID3D12Device_CreateHeap(context.device, &heap_desc, &IID_ID3D12Heap, (void **)&tier2_heap);
+        ok(hr == S_OK, "Failed to create tier2 heap, hr %#x.\n", (int)hr);
+
+        memset(&resource_desc, 0, sizeof(resource_desc));
+        resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        resource_desc.Width = 64;
+        resource_desc.Height = 64;
+        resource_desc.DepthOrArraySize = 1;
+        resource_desc.MipLevels = 1;
+        resource_desc.Format = DXGI_FORMAT_R32_UINT;
+        resource_desc.SampleDesc.Count = 1;
+        resource_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+        hr = ID3D12Device_CreatePlacedResource(context.device, tier2_heap, 0, &resource_desc,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, NULL, &IID_ID3D12Resource, (void **)&placed_tex);
+        ok(hr == S_OK, "Failed to create placed texture on tier2 heap, hr %#x.\n", (int)hr);
+
+        memset(&resource_desc, 0, sizeof(resource_desc));
+        resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        resource_desc.Width = tile_size;
+        resource_desc.Height = 1;
+        resource_desc.DepthOrArraySize = 1;
+        resource_desc.MipLevels = 1;
+        resource_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        resource_desc.SampleDesc.Count = 1;
+
+        hr = ID3D12Device_CreatePlacedResource(context.device, tier2_heap, 1ull << 20, &resource_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&placed_buf);
+        ok(hr == S_OK, "Failed to create placed buffer on tier2 heap, hr %#x.\n", (int)hr);
+
+        data[0] = 0x55aa1122u;
+        upload_buf = create_upload_buffer(context.device, sizeof(data), data);
+        ID3D12GraphicsCommandList_CopyBufferRegion(context.list, placed_buf, 0, upload_buf, 0, sizeof(uint32_t));
+        transition_resource_state(context.list, placed_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        get_buffer_readback_with_command_list(placed_buf, DXGI_FORMAT_R32_UINT, &rb,
+                context.queue, context.list);
+        ok(get_readback_uint(&rb, 0, 0, 0) == 0x55aa1122u, "Tier2 placed buffer got %#x, expected 0x55aa1122.\n",
+                get_readback_uint(&rb, 0, 0, 0));
+        release_resource_readback(&rb);
+        reset_command_list(context.list, context.allocator);
+
+        ID3D12Resource_Release(upload_buf);
+        ID3D12Resource_Release(placed_buf);
+        ID3D12Resource_Release(placed_tex);
+        ID3D12Heap_Release(tier2_heap);
     }
 
     destroy_test_context(&context);
