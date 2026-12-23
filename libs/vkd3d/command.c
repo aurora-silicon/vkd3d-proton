@@ -22551,7 +22551,13 @@ static VkAccessFlags2 vk_access_flags_from_d3d12_barrier(struct d3d12_command_li
     if (access & D3D12_BARRIER_ACCESS_VERTEX_BUFFER)
         vk_access |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
     if (access & D3D12_BARRIER_ACCESS_CONSTANT_BUFFER)
+    {
         vk_access |= VK_ACCESS_2_UNIFORM_READ_BIT;
+
+        /* We might not read constants through a uniform buffer. */
+        if (list->device->bindless_state.flags & (VKD3D_BINDLESS_CBV_AS_SSBO | VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV))
+            vk_access |= VK_ACCESS_2_SHADER_READ_BIT;
+    }
     if (access & D3D12_BARRIER_ACCESS_INDEX_BUFFER)
         vk_access |= VK_ACCESS_2_INDEX_READ_BIT;
     if (access & D3D12_BARRIER_ACCESS_RENDER_TARGET)
