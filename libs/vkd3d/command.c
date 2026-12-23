@@ -14420,10 +14420,15 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                         (vk_memory_barrier.dstStageMask & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR))
                 {
                     /* This is only here for scratch buffers. Shaders cannot access an RTAS through this resource,
-                     * so don't make them wait for one. */
+                     * so only builds need RTAS access made visible. Shaders still wait for earlier builds,
+                     * since the resource may have been their scratch buffer.
+                     * Builds read inputs as shader reads, but cannot perform shader writes. */
                     d3d12_command_list_barrier_batch_add_global_transition(list, &batch,
                             vk_memory_barrier.srcStageMask, vk_memory_barrier.srcAccessMask,
-                            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, vk_memory_barrier.dstAccessMask);
+                            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                            vk_memory_barrier.dstAccessMask & (VK_ACCESS_2_SHADER_READ_BIT |
+                                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR));
                     vk_memory_barrier.dstStageMask &= ~VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
                     vk_memory_barrier.dstAccessMask &= ~(VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
                             VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
