@@ -13764,6 +13764,7 @@ static void d3d12_command_list_barrier_batch_add_global_transition(
         VkPipelineStageFlags2 dstStageMask, VkAccessFlags2 dstAccessMask)
 {
     VkMemoryBarrier2 *vk_barrier;
+    bool empty_src, full;
     uint32_t i;
 
     if (!srcStageMask && !dstStageMask)
@@ -13771,11 +13772,18 @@ static void d3d12_command_list_barrier_batch_add_global_transition(
 
     srcAccessMask = vk_access_flags_strip_reads(srcAccessMask);
 
+    /* srcStageMask grows below, so decide this up front. Once the batch is full, barriers are fused into
+     * the last one, which may hide the empty destination of an earlier barrier. A barrier with an empty source
+     * must then wait for everything. */
+    empty_src = !srcStageMask;
+    full = batch->memory_barrier_count == ARRAY_SIZE(batch->vk_memory_barriers);
+
     /* Barriers in D3D12 behave as if they happen in order, but the barriers of one vkCmdPipelineBarrier2 are unordered.
      * If this barrier continues an earlier one, it also has to wait for whatever the earlier one waits for. */
     for (i = 0; i < batch->memory_barrier_count; i++)
     {
-        if (vk_stage_flags_may_chain(batch->vk_memory_barriers[i].dstStageMask, srcStageMask))
+        if ((empty_src && (full || !batch->vk_memory_barriers[i].dstStageMask)) ||
+                vk_stage_flags_may_chain(batch->vk_memory_barriers[i].dstStageMask, srcStageMask))
         {
             srcStageMask |= batch->vk_memory_barriers[i].srcStageMask;
             srcAccessMask |= batch->vk_memory_barriers[i].srcAccessMask;
@@ -13793,8 +13801,9 @@ static void d3d12_command_list_barrier_batch_add_global_transition(
             return;
         }
 
+        /* Keep empty destinations apart, so that a later barrier with an empty source can find them. */
         if (vk_barrier->srcStageMask == srcStageMask && vk_barrier->srcAccessMask == srcAccessMask &&
-                vk_barrier->dstAccessMask == dstAccessMask)
+                vk_barrier->dstAccessMask == dstAccessMask && !vk_barrier->dstStageMask == !dstStageMask)
         {
             vk_barrier->dstStageMask |= dstStageMask;
             return;
