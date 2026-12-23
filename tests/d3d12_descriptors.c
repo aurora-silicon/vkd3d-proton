@@ -7906,3 +7906,86 @@ void test_descriptor_heap_rebind_invalidation(void)
     ID3D12DescriptorHeap_Release(sampler2);
     destroy_test_context(&context);
 }
+
+void test_large_view_descriptor_heap(void)
+{
+    D3D12_FEATURE_DATA_D3D12_OPTIONS19 options19;
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc;
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbv_desc;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle;
+    struct test_context_desc desc;
+    ID3D12DescriptorHeap *heap;
+    struct test_context context;
+    ID3D12Resource *cb;
+    UINT target_count;
+    HRESULT hr;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_pipeline = true;
+    desc.no_render_target = true;
+    desc.no_root_signature = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    memset(&options19, 0, sizeof(options19));
+    hr = ID3D12Device_CheckFeatureSupport(context.device, D3D12_FEATURE_D3D12_OPTIONS19,
+            &options19, sizeof(options19));
+    if (FAILED(hr) || !options19.MaxViewDescriptorHeapSize)
+    {
+        skip("D3D12_FEATURE_D3D12_OPTIONS19 is not supported.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    ok(options19.MaxViewDescriptorHeapSize >= 1000000,
+            "MaxViewDescriptorHeapSize %u is below D3D12 minimum 1000000.\n",
+            options19.MaxViewDescriptorHeapSize);
+
+    target_count = options19.MaxViewDescriptorHeapSize > 1000000
+            ? min(options19.MaxViewDescriptorHeapSize, 2000000u)
+            : 1000000u;
+
+    memset(&heap_desc, 0, sizeof(heap_desc));
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = target_count;
+    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    heap = NULL;
+    hr = ID3D12Device_CreateDescriptorHeap(context.device, &heap_desc,
+            &IID_ID3D12DescriptorHeap, (void **)&heap);
+    ok(hr == S_OK, "Failed to create %u-descriptor shader-visible view heap (max %u), hr %#x.\n",
+            target_count, options19.MaxViewDescriptorHeapSize, (int)hr);
+
+    if (SUCCEEDED(hr))
+    {
+        cb = create_default_buffer(context.device, 256,
+                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        cbv_desc.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(cb);
+        cbv_desc.SizeInBytes = 256;
+        cpu_handle = get_cpu_handle(context.device, heap,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, target_count - 1);
+        ID3D12Device_CreateConstantBufferView(context.device, &cbv_desc, cpu_handle);
+
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(context.list, 1, &heap);
+        hr = ID3D12GraphicsCommandList_Close(context.list);
+        ok(hr == S_OK, "Failed to close command list, hr %#x.\n", (int)hr);
+        exec_command_list(context.queue, context.list);
+        wait_queue_idle(context.device, context.queue);
+
+        ID3D12Resource_Release(cb);
+        ID3D12DescriptorHeap_Release(heap);
+    }
+
+    if (options19.MaxViewDescriptorHeapSize < UINT_MAX)
+    {
+        heap_desc.NumDescriptors = options19.MaxViewDescriptorHeapSize + 1;
+        heap = NULL;
+        hr = ID3D12Device_CreateDescriptorHeap(context.device, &heap_desc,
+                &IID_ID3D12DescriptorHeap, (void **)&heap);
+        ok(hr == E_INVALIDARG, "Expected E_INVALIDARG for NumDescriptors=%u (> max %u), got hr %#x.\n",
+                heap_desc.NumDescriptors, options19.MaxViewDescriptorHeapSize, (int)hr);
+        if (SUCCEEDED(hr) && heap)
+            ID3D12DescriptorHeap_Release(heap);
+    }
+
+    destroy_test_context(&context);
+}
