@@ -2591,6 +2591,85 @@ static inline struct d3d12_pipeline_state *impl_from_ID3D12PipelineState(ID3D12P
 /* ID3D12PipelineLibrary */
 typedef ID3D12PipelineLibrary1 d3d12_pipeline_library_iface;
 
+struct vkd3d_spirv_cache_entry;
+
+struct vkd3d_spirv_disk_cache_item
+{
+    uint64_t hash;
+    void *data;
+    size_t size;
+};
+
+/* Persists SPIR-V stage cache entries in a stream archive when the application manages pipeline caches itself.
+ * Entries are found through an index which the disk thread builds once at startup and never changes afterwards,
+ * and written by the disk thread, so lookups and stores take no lock over file I/O. */
+struct vkd3d_spirv_disk_cache
+{
+    struct d3d12_device *device;
+    struct vkd3d_memory_mapped_file mapped_file;
+    struct hash_map index;
+    uint32_t index_ready;
+    uint32_t cancellation_point;
+
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    pthread_cond_t index_cond;
+    bool thread_active;
+    struct vkd3d_spirv_disk_cache_item *items;
+    size_t items_count;
+    size_t items_size;
+    size_t items_bytes;
+
+    FILE *write_file;
+    bool attempted_write;
+    uint64_t archive_bytes;
+    char read_path[VKD3D_PATH_MAX];
+    char write_path[VKD3D_PATH_MAX];
+};
+
+void vkd3d_spirv_disk_cache_init(struct vkd3d_spirv_disk_cache *cache, struct d3d12_device *device);
+void vkd3d_spirv_disk_cache_cleanup(struct vkd3d_spirv_disk_cache *cache);
+bool vkd3d_spirv_disk_cache_find(struct vkd3d_spirv_disk_cache *cache, uint64_t hash,
+        const void **data, size_t *size);
+/* Takes ownership of data. */
+void vkd3d_spirv_disk_cache_store(struct vkd3d_spirv_disk_cache *cache, uint64_t hash, void *data, size_t size);
+static inline bool vkd3d_spirv_disk_cache_is_enabled(const struct vkd3d_spirv_disk_cache *cache)
+{
+    return cache->device != NULL;
+}
+
+size_t vkd3d_compute_size_varint(const uint32_t *words, size_t word_count);
+uint8_t *vkd3d_encode_varint(uint8_t *buffer, const uint32_t *words, size_t word_count);
+bool vkd3d_decode_varint(uint32_t *words, size_t words_size, const uint8_t *buffer, size_t buffer_size);
+
+#define VKD3D_SPIRV_CACHE_BUCKET_COUNT 4096u
+#define VKD3D_SPIRV_CACHE_MAX_BYTES (512u * 1024u * 1024u)
+
+struct vkd3d_spirv_cache
+{
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    struct vkd3d_spirv_cache_entry **buckets;
+    struct list lru_list;
+    size_t total_bytes;
+    size_t peak_bytes;
+    size_t entry_count;
+    /* Counted under mutex, logged every VKD3D_SPIRV_CACHE_LOG_INTERVAL lookups and at cleanup. */
+    uint64_t lookups;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t waits;
+    uint64_t evictions;
+    uint64_t disk_hits;
+    uint64_t disk_stores;
+    struct vkd3d_spirv_disk_cache disk;
+    bool initialized;
+};
+
+void vkd3d_spirv_cache_init(struct vkd3d_spirv_cache *cache, struct d3d12_device *device);
+void vkd3d_spirv_cache_cleanup(struct vkd3d_spirv_cache *cache);
+
 struct vkd3d_pipeline_library_disk_cache_item
 {
     struct d3d12_pipeline_state *state;
@@ -5982,6 +6061,7 @@ struct d3d12_device
     struct vkd3d_sampler_state sampler_state;
     struct vkd3d_shader_debug_ring debug_ring;
     struct vkd3d_pipeline_library_disk_cache disk_cache;
+    struct vkd3d_spirv_cache spirv_cache;
     struct vkd3d_global_descriptor_buffer global_descriptor_buffer;
     struct vkd3d_address_binding_tracker address_binding_tracker;
     rwlock_t vertex_input_lock;
