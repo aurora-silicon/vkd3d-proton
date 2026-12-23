@@ -22551,6 +22551,9 @@ static void d3d12_command_list_merge_copy_tracking_global_barrier(struct d3d12_c
 static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_command_list *list,
         D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access)
 {
+    /* The umbrella scopes include input assembly, but it can only perform some types of access.
+     * Adding the stages anyway makes all later geometry work wait for a barrier that does not concern it. */
+    const bool any_access = access == D3D12_BARRIER_ACCESS_COMMON || access == D3D12_BARRIER_ACCESS_NO_ACCESS;
     VkPipelineStageFlags2 stages = 0;
 
     /* Resolve umbrella scopes. */
@@ -22570,11 +22573,13 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
 
     if (sync & D3D12_BARRIER_SYNC_DRAW)
     {
-        sync |= D3D12_BARRIER_SYNC_INDEX_INPUT |
-                D3D12_BARRIER_SYNC_VERTEX_SHADING |
+        sync |= D3D12_BARRIER_SYNC_VERTEX_SHADING |
                 D3D12_BARRIER_SYNC_PIXEL_SHADING |
                 D3D12_BARRIER_SYNC_DEPTH_STENCIL |
                 D3D12_BARRIER_SYNC_RENDER_TARGET;
+
+        if (any_access || (access & D3D12_BARRIER_ACCESS_INDEX_BUFFER))
+            sync |= D3D12_BARRIER_SYNC_INDEX_INPUT;
     }
 
     if (sync & D3D12_BARRIER_SYNC_ALL_SHADING)
@@ -22601,8 +22606,9 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
 
     if (sync & D3D12_BARRIER_SYNC_VERTEX_SHADING)
     {
-        stages |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
-                VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+        stages |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+        if (any_access || (access & D3D12_BARRIER_ACCESS_VERTEX_BUFFER))
+            stages |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
         if (access == D3D12_BARRIER_ACCESS_COMMON || (access & D3D12_BARRIER_ACCESS_STREAM_OUTPUT))
             stages |= VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
     }
