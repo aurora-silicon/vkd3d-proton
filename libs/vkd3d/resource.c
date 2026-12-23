@@ -493,6 +493,13 @@ static bool d3d12_device_prefers_general_depth_stencil(const struct d3d12_device
          * either way. */
         return true;
     }
+    else if (d3d12_device_uses_borealis_queue_policy(device))
+    {
+        /* Borealis keeps depth/stencil compression in GENERAL and avoids
+         * per-command-list DSV promote/decay SHADER_READ barriers that break
+         * cross-command-buffer render-pass packing on parallel D3D12 passes. */
+        return true;
+    }
 
     return false;
 }
@@ -4555,6 +4562,10 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
     vkd3d_queue_timeline_trace_register_instantaneous(&device->queue_timeline_trace,
             VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_COMMITTED_RESOURCE_ALLOCATION, object->res.cookie.index);
 
+    if (heap_properties && is_cpu_accessible_gpu_writable_heap(heap_properties))
+        vkd3d_atomic_uint32_store_explicit(&device->has_cpu_accessible_gpu_writable_heap, 1,
+                vkd3d_memory_order_release);
+
     *resource = object;
     return S_OK;
 
@@ -4985,11 +4996,9 @@ void vkd3d_view_decref(struct vkd3d_view *view, struct d3d12_device *device)
         vkd3d_view_destroy(view, device);
 }
 
-void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
-        struct d3d12_device *device)
+static inline unsigned int d3d12_desc_prepare_copy(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
+        struct d3d12_device *device, bool copy_range_aux, VkCopyDescriptorSet *vk_copies)
 {
-    VkCopyDescriptorSet vk_copies[VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     const struct vkd3d_bindless_set_info *set_info;
     struct vkd3d_descriptor_binding binding;
     uint32_t set_mask, set_info_index;
@@ -5065,17 +5074,15 @@ void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descript
         }
     }
 
-    if (flags & VKD3D_DESCRIPTOR_FLAG_RAW_VA_AUX_BUFFER)
+    if (copy_range_aux || (flags & VKD3D_DESCRIPTOR_FLAG_RAW_VA_AUX_BUFFER))
     {
         const VkDeviceAddress *src_vas = src.heap->raw_va_aux_buffer.host_ptr;
         VkDeviceAddress *dst_vas = dst.heap->raw_va_aux_buffer.host_ptr;
         dst_vas[dst.offset] = src_vas[src.offset];
     }
 
-    if (copy_count)
-        VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL, copy_count, vk_copies));
-
-    if (flags & VKD3D_DESCRIPTOR_FLAG_BUFFER_OFFSET)
+    if ((flags & VKD3D_DESCRIPTOR_FLAG_BUFFER_OFFSET) ||
+            (copy_range_aux && (device->bindless_state.flags & (VKD3D_TYPED_OFFSET_BUFFER | VKD3D_SSBO_OFFSET_BUFFER))))
     {
         const struct vkd3d_bound_buffer_range *src_buffer_ranges = src.heap->buffer_ranges.host_ptr;
         struct vkd3d_bound_buffer_range *dst_buffer_ranges = dst.heap->buffer_ranges.host_ptr;
@@ -5084,6 +5091,94 @@ void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descript
 
     *dst.types = *src.types;
     *dst.view = *src.view;
+    return copy_count;
+}
+
+static inline void d3d12_desc_copy_one(vkd3d_cpu_descriptor_va_t dst, vkd3d_cpu_descriptor_va_t src,
+        struct d3d12_device *device, bool copy_range_aux)
+{
+    VkCopyDescriptorSet vk_copies[VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    unsigned int copy_count;
+
+    copy_count = d3d12_desc_prepare_copy(dst, src, device, copy_range_aux, vk_copies);
+    if (copy_count)
+        VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL, copy_count, vk_copies));
+}
+
+static inline bool d3d12_desc_supports_split_128_32(struct d3d12_device *device)
+{
+    return d3d12_device_uses_descriptor_buffers(device) &&
+            (device->bindless_state.flags & VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED) &&
+            !(device->bindless_state.flags & (VKD3D_SSBO_OFFSET_BUFFER | VKD3D_TYPED_OFFSET_BUFFER |
+            VKD3D_BINDLESS_MUTABLE_EMBEDDED | VKD3D_BINDLESS_MUTABLE_TYPE_RAW_SSBO)) &&
+            device->bindless_state.legacy.set_info[VKD3D_BINDLESS_STATE_INFO_INDEX_MUTABLE_SPLIT_TYPED].host_mapping_descriptor_size == 128 &&
+            device->bindless_state.legacy.set_info[VKD3D_BINDLESS_STATE_INFO_INDEX_MUTABLE_SPLIT_RAW].host_mapping_descriptor_size == 32;
+}
+
+static void d3d12_desc_gather_split_128_32(D3D12_CPU_DESCRIPTOR_HANDLE handle,
+        const D3D12_CPU_DESCRIPTOR_HANDLE *sources, unsigned int count)
+{
+    struct d3d12_desc_split dst = d3d12_desc_decode_va(handle.ptr);
+    uint8_t *typed = dst.heap->fast_pointer_bank[0];
+    uint8_t *raw = dst.heap->fast_pointer_bank[1];
+    VkDeviceAddress *vas = dst.heap->fast_pointer_bank[2];
+    size_t i;
+
+    /* Each input can come from a different heap. As in desc_copy_range,
+     * the mask also identifies the set for a single descriptor. */
+    for (i = 0; i < count; ++i)
+    {
+        struct d3d12_desc_split src = d3d12_desc_decode_va(sources[i].ptr);
+        const VkDeviceAddress *src_vas = src.heap->fast_pointer_bank[2];
+        unsigned int mask = src.types->set_info_mask;
+        size_t offset = dst.offset + i;
+
+        if (mask & (1u << VKD3D_BINDLESS_STATE_INFO_INDEX_MUTABLE_SPLIT_TYPED))
+            memcpy(typed + offset * 128, (const uint8_t *)src.heap->fast_pointer_bank[0] + (size_t)src.offset * 128, 128);
+        if (mask & (1u << VKD3D_BINDLESS_STATE_INFO_INDEX_MUTABLE_SPLIT_RAW))
+            memcpy(raw + offset * 32, (const uint8_t *)src.heap->fast_pointer_bank[1] + (size_t)src.offset * 32, 32);
+
+        vas[offset] = src_vas[src.offset];
+        dst.types[i] = *src.types;
+        dst.view[i] = *src.view;
+    }
+}
+
+void d3d12_desc_gather(struct d3d12_device *device, D3D12_CPU_DESCRIPTOR_HANDLE dst,
+        const D3D12_CPU_DESCRIPTOR_HANDLE *sources, unsigned int count, unsigned int increment,
+        D3D12_DESCRIPTOR_HEAP_TYPE heap_type)
+{
+    VkCopyDescriptorSet copies[4 * VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    unsigned int i, pending = 0;
+
+    if (count > 1 && heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            d3d12_desc_supports_split_128_32(device))
+    {
+        d3d12_desc_gather_split_128_32(dst, sources, count);
+        return;
+    }
+
+    /* A shader-visible destination cannot also be a valid source heap. */
+    for (i = 0; i < count; ++i, dst.ptr += increment)
+    {
+        pending += d3d12_desc_prepare_copy(dst.ptr, sources[i].ptr, device,
+                heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, copies + pending);
+        if (pending > ARRAY_SIZE(copies) - VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS)
+        {
+            VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL, pending, copies));
+            pending = 0;
+        }
+    }
+    if (pending)
+        VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL, pending, copies));
+}
+
+void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
+        struct d3d12_device *device)
+{
+    d3d12_desc_copy_one(dst_va, src_va, device, false);
 }
 
 void d3d12_desc_copy_range(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
@@ -5190,6 +5285,24 @@ void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t
             vkd3d_memcpy_aligned_cached((void *)dst_va, (const void *)src_va,
                     device->bindless_state.sampler_size * count);
         }
+    }
+    else if (count == 1)
+    {
+#ifndef VKD3D_ENABLE_DESCRIPTOR_QA
+        if (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                d3d12_desc_supports_split_128_32(device) &&
+                (d3d12_desc_decode_va(dst_va).heap->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE dst = {dst_va}, src = {src_va};
+
+            d3d12_desc_gather_split_128_32(dst, &src, 1);
+            return;
+        }
+#endif
+
+        /* Keep the raw address and bounds entries of a range copy, including
+         * the zero address when a null descriptor replaces a live buffer. */
+        d3d12_desc_copy_one(dst_va, src_va, device, heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
     else
         d3d12_desc_copy_range(dst_va, src_va, count, heap_type, device);
@@ -5904,6 +6017,15 @@ static void d3d12_descriptor_heap_write_null_descriptor_template_embedded(struct
     }
 }
 
+/* A null write clears all sibling sets. Choose a null type legal for each layout. */
+static VkDescriptorType d3d12_compatible_null_type(uint32_t allowed,
+        VkDescriptorType fallback, VkDescriptorType requested)
+{
+    if ((unsigned int)requested < 32 && (allowed & (1u << requested)))
+        return requested;
+    return fallback;
+}
+
 static void d3d12_descriptor_heap_write_null_descriptor_template(vkd3d_cpu_descriptor_va_t desc_va,
         VkDescriptorType vk_mutable_descriptor_type)
 {
@@ -5950,7 +6072,9 @@ static void d3d12_descriptor_heap_write_null_descriptor_template(vkd3d_cpu_descr
             dst += offset * null_descriptor_template->writes.payloads[i].desc_size;
             src = null_descriptor_template->writes.payloads[i].src_payload;
             if (!src)
-                src = vkd3d_bindless_state_get_null_descriptor_payload(bindless_state, vk_mutable_descriptor_type);
+                src = vkd3d_bindless_state_get_null_descriptor_payload(bindless_state,
+                        d3d12_compatible_null_type(null_descriptor_template->mutable_type_masks[i],
+                                null_descriptor_template->mutable_fallback_types[i], vk_mutable_descriptor_type));
             memcpy(dst, src, null_descriptor_template->writes.payloads[i].desc_size);
         }
     }
@@ -5962,7 +6086,9 @@ static void d3d12_descriptor_heap_write_null_descriptor_template(vkd3d_cpu_descr
         {
             writes[i] = null_descriptor_template->writes.descriptors.writes[i];
             if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
-                writes[i].descriptorType = vk_mutable_descriptor_type;
+                writes[i].descriptorType = d3d12_compatible_null_type(
+                        null_descriptor_template->mutable_type_masks[i],
+                        null_descriptor_template->mutable_fallback_types[i], vk_mutable_descriptor_type);
             writes[i].dstArrayElement = offset;
         }
 
@@ -9482,7 +9608,7 @@ static HRESULT d3d12_descriptor_heap_create_descriptor_buffer(struct d3d12_descr
                 src_null_payloads[set_count] = vkd3d_bindless_state_get_null_descriptor_payload(
                         &device->bindless_state,
                         set_info->vk_descriptor_type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ?
-                                VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : set_info->vk_descriptor_type);
+                                set_info->vk_init_null_descriptor_type : set_info->vk_descriptor_type);
             }
 
             src_null_payload_sizes[set_count] = set_info->host_mapping_descriptor_size;
@@ -10167,6 +10293,18 @@ static HRESULT d3d12_descriptor_heap_init_legacy(struct d3d12_descriptor_heap *d
                 if (descriptor_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
                         !d3d12_device_use_embedded_mutable_descriptors(device))
                 {
+                    if (set_info->vk_descriptor_type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+                    {
+                        struct d3d12_null_descriptor_template *tmpl = &descriptor_heap->null_descriptor_template;
+                        VkDescriptorType types[VKD3D_MAX_MUTABLE_DESCRIPTOR_TYPES];
+                        unsigned int count, j;
+
+                        count = vkd3d_bindless_build_mutable_type_list(types, device->bindless_state.flags, set_info->flags);
+                        for (j = 0; j < count; j++)
+                            tmpl->mutable_type_masks[tmpl->num_writes] |= 1u << types[j];
+                        tmpl->mutable_fallback_types[tmpl->num_writes] = set_info->vk_init_null_descriptor_type;
+                    }
+
                     if (d3d12_device_uses_descriptor_buffers(device))
                         d3d12_descriptor_heap_add_null_descriptor_template_buffers(descriptor_heap, set_info, i);
                     else

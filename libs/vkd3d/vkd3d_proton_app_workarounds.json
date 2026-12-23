@@ -33,7 +33,7 @@
       "name" : "Sam4.exe"
     },
     {
-      "configEnable" : [ "ALLOW_SBT_COLLECTION" ],
+      "configEnable" : [ "ALLOW_SBT_COLLECTION", "SKIP_WBI_MARKERS" ],
       "name" : "Cyberpunk2077.exe"
     },
     {

@@ -300,6 +300,7 @@ struct vkd3d_fence_worker
     pthread_cond_t cond;
     bool should_exit;
 
+    uint32_t pending_fence_callbacks;
     uint32_t enqueued_fence_count;
     struct vkd3d_waiting_fence *enqueued_fences;
     size_t enqueued_fences_size;
@@ -340,6 +341,10 @@ struct vkd3d_fence_worker
 #define VKD3D_VA_NEXT_BITS (12)
 #define VKD3D_VA_NEXT_COUNT (1ull << VKD3D_VA_NEXT_BITS)
 #define VKD3D_VA_NEXT_MASK (VKD3D_VA_NEXT_COUNT - 1)
+
+/* Synthetic address range above 48-bit hardware GPU VAs for TRANSFER_DST-only
+ * READBACK allocations that do not request VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT. */
+#define VKD3D_SYNTHETIC_VA_BASE (1ull << 48)
 
 void vkd3d_add_wait_to_all_queues(struct d3d12_device *device,
         VkSemaphore vk_semaphore, uint64_t value);
@@ -632,6 +637,7 @@ void d3d_destruction_notifier_notify(struct d3d_destruction_notifier *notifier);
 /* ID3D12Fence */
 struct d3d12_fence_value
 {
+    bool worker_ordered;
     uint64_t virtual_value;
     uint64_t update_count;
     VkSemaphore vk_semaphore;
@@ -698,6 +704,11 @@ struct d3d12_fence
 
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
+    uint64_t caller_retired_through;
+    uint64_t completion_serial;
+    VkSemaphore direct_interrupt;
+    uint64_t direct_interrupt_value;
+    struct d3d12_direct_wait *direct_wait;
 };
 
 static inline struct d3d12_fence *impl_from_ID3D12Fence1(ID3D12Fence1 *iface)
@@ -800,6 +811,7 @@ enum vkd3d_allocation_flag
     VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION  = (1u << 7),
     VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS = (1u << 8),
     VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER = (1u << 9),
+    VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS = (1u << 10),
 };
 
 #define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 8)
@@ -1017,6 +1029,7 @@ struct vkd3d_memory_allocator
     size_t chunks_count;
 
     struct vkd3d_va_map va_map;
+    UINT64 next_synthetic_va;
 
     /* For workaround purposes. Hold onto sparse resources in a ring buffer so that
      * their VAs remain valid longer than they should. */
@@ -1549,6 +1562,9 @@ typedef uintptr_t vkd3d_cpu_descriptor_va_t;
 
 void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst, vkd3d_cpu_descriptor_va_t src,
         unsigned int count, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, struct d3d12_device *device);
+void d3d12_desc_gather(struct d3d12_device *device, D3D12_CPU_DESCRIPTOR_HANDLE dst,
+        const D3D12_CPU_DESCRIPTOR_HANDLE *sources, unsigned int count, unsigned int increment,
+        D3D12_DESCRIPTOR_HEAP_TYPE heap_type);
 void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst,
         vkd3d_cpu_descriptor_va_t src, struct d3d12_device *device);
 
@@ -1674,6 +1690,8 @@ struct d3d12_null_descriptor_template
         } descriptors;
     } writes;
 
+    uint32_t mutable_type_masks[VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
+    VkDescriptorType mutable_fallback_types[VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
     unsigned int num_writes;
     unsigned int set_info_mask;
     bool has_mutable_descriptors;
@@ -3147,6 +3165,15 @@ struct vkd3d_rendering_info
     bool keep_resolves_and_discards;
 };
 
+struct vkd3d_render_pass_key
+{
+    uint64_t geometry_key;
+    VkImageView color_views[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    VkImageView depth_view;
+    VkImageView stencil_view;
+    uint8_t color_count;
+};
+
 /* ID3D12CommandListExt */
 typedef ID3D12GraphicsCommandListExt2 d3d12_command_list_vkd3d_ext_iface;
 
@@ -3482,6 +3509,7 @@ struct d3d12_command_list_sequence
     unsigned int active_non_inline_running_queries;
     bool observes_indirect_argument_barrier;
     bool has_post_indirect_barrier_work;
+    bool wrote_host_readable;
 
     struct d3d12_command_list_clear_uav_tracking clear_uav;
 
@@ -3635,6 +3663,20 @@ struct d3d12_command_list
     VkPipeline command_buffer_pipeline;
 
     struct vkd3d_rendering_info rendering_info;
+
+    /* Render pass continuation across command lists (Borealis policy, see
+     * d3d12_command_queue_execute()): the geometry and attachments of the
+     * list's first and last render pass instance, whether the first preserves
+     * its attachments (LOAD or NONE) and only commands without cost (resource
+     * barriers, WriteBufferImmediate, state) came before it, whether the list
+     * has a single render pass instance, and whether the list ended inside the
+     * last. */
+    struct vkd3d_render_pass_key rp_first_key;
+    struct vkd3d_render_pass_key rp_last_key;
+    bool rp_seen;
+    bool rp_single;
+    bool rp_head_clean;
+    bool rp_tail_open;
     struct vkd3d_dynamic_state dynamic_state;
     struct vkd3d_pipeline_bindings graphics_bindings;
     struct vkd3d_pipeline_bindings compute_bindings;
@@ -3864,6 +3906,7 @@ struct vkd3d_queue
 
     VkCommandPool barrier_pool;
     VkCommandBuffer barrier_command_buffer;
+    VkCommandBuffer host_barrier_command_buffer;
     VkSemaphore submission_timeline;
     uint64_t submission_timeline_count;
 
@@ -3945,6 +3988,9 @@ struct d3d12_command_queue_submission_execute
 {
     VkCommandBufferSubmitInfo *cmd;
     uint32_t *cmd_cost;
+    /* Non-zero: this command buffer continues the render pass the one before
+     * it ended in (Borealis policy only, else NULL). */
+    uint8_t *cmd_continues;
     struct d3d12_command_allocator **command_allocators;
     UINT cmd_count;
     UINT num_command_allocators;
@@ -4043,6 +4089,21 @@ typedef ID3D12CommandQueueExt d3d12_command_queue_vkd3d_ext_iface;
 /* ID3D12CommandQueue */
 typedef ID3D12CommandQueue d3d12_command_queue_iface;
 
+/* Staggered command chunks that a logical queue keeps in flight under the
+ * Borealis queue policy while graphics and non-graphics queues share its
+ * Vulkan queue: after each staggered submission, the host waits until at
+ * most this many of the queue's chunks are pending. This is a steady-state
+ * throttle per logical queue, not a bound on the shared queue: the history
+ * starts empty and is cleared whenever staggering changes, and several
+ * logical queues submit to the same Vulkan queue. More chunks keep the GPU
+ * fed across the host's wait-and-submit round trip, and how many that takes
+ * depends on the round trip and on a chunk's GPU time. The value is the one
+ * measured on the M5 Max (G17C): in Cyberpunk 2077, GPU idle time per frame
+ * fell from 7.7 ms at depth 2 to 3.6 ms at depth 10, and depth 14 gave no
+ * further gain. Queues that stagger to let a higher-priority queue's work
+ * in keep vkd3d's one chunk. */
+#define VKD3D_BOREALIS_STAGGER_DEPTH 10
+
 struct d3d12_command_queue
 {
     d3d12_command_queue_iface ID3D12CommandQueue_iface;
@@ -4070,7 +4131,10 @@ struct d3d12_command_queue
 
     uint64_t last_submission_timeline_value;
     UINT64 last_submission_time_ns;
+    uint64_t stagger_history[VKD3D_BOREALIS_STAGGER_DEPTH - 1];
+    uint32_t stagger_history_index;
     bool stagger_submissions;
+    bool stagger_yields_to_priority;
 
     struct vkd3d_fence_worker fence_worker;
     struct vkd3d_private_store private_store;
@@ -6069,6 +6133,7 @@ struct d3d12_device
     uint32_t descriptor_heap_gpu_next;
 
     HRESULT removed_reason;
+    uint32_t has_cpu_accessible_gpu_writable_heap;
 
     const struct vkd3d_format *formats;
     const struct vkd3d_format *depth_stencil_formats;
@@ -6206,6 +6271,12 @@ static inline bool is_cpu_accessible_heap(const D3D12_HEAP_PROPERTIES *propertie
                 || properties->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
     }
     return true;
+}
+
+static inline bool is_cpu_accessible_gpu_writable_heap(const D3D12_HEAP_PROPERTIES *properties)
+{
+    return properties->Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
+            (properties->Type == D3D12_HEAP_TYPE_CUSTOM && is_cpu_accessible_heap(properties));
 }
 
 static inline bool is_cpu_accessible_system_memory_heap(const D3D12_HEAP_PROPERTIES *properties)
@@ -6394,6 +6465,7 @@ static inline unsigned int d3d12_device_get_descriptor_handle_increment_size(
     }
 }
 
+uint32_t vkd3d_bindless_build_mutable_type_list(VkDescriptorType *list, uint32_t bindless_flags, uint32_t set_flags);
 uint32_t vkd3d_bindless_get_mutable_descriptor_type_size(struct d3d12_device *device);
 bool vkd3d_bindless_supports_embedded_mutable_type(struct d3d12_device *device, uint32_t flags);
 
@@ -7410,6 +7482,7 @@ bool d3d12_device_allow_emulated_barycentrics(struct d3d12_device *device);
 bool vkd3d_application_has_broken_wave128(void);
 bool vkd3d_application_requires_min16_denorms(void);
 bool vkd3d_application_attempts_complex_multiview(void);
+bool d3d12_device_uses_borealis_queue_policy(const struct d3d12_device *device);
 void d3d12_device_init_workarounds(struct d3d12_device *device);
 uint32_t vkd3d_get_instance_application_version(void);
 

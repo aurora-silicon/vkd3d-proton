@@ -600,6 +600,14 @@ void d3d12_device_caps_override_application(struct d3d12_device *device)
 void vkd3d_physical_device_info_apply_workarounds(struct vkd3d_physical_device_info *info,
         struct d3d12_device *device)
 {
+    if (d3d12_device_uses_borealis_queue_policy(device))
+    {
+        /* Keep explicit attachment and shader-read layouts on Borealis. This
+         * only changes GPUs on which the driver exposes unified layouts. */
+        info->unified_image_layouts_features.unifiedImageLayouts = VK_FALSE;
+        info->unified_image_layouts_features.unifiedImageLayoutsVideo = VK_FALSE;
+    }
+
     /* A performance workaround for NV.
      * The 16 byte offset is a lie, as that is only actually required when we
      * use vectorized load-stores. When we emit vectorized load-store ops,
@@ -671,6 +679,12 @@ void vkd3d_physical_device_info_apply_workarounds(struct vkd3d_physical_device_i
     }
 }
 
+#ifndef VK_DRIVER_ID_AURORA_BOREALIS
+#define VKD3D_DRIVER_ID_AURORA_BOREALIS 35u
+#else
+#define VKD3D_DRIVER_ID_AURORA_BOREALIS ((uint32_t)VK_DRIVER_ID_AURORA_BOREALIS)
+#endif
+
 bool vkd3d_driver_id_wraps_ssbo_32bit_before_robustness(VkDriverId driver_id)
 {
     /* In Vulkan, it's more or less UB when accessing a logical array outside its bounds.
@@ -687,6 +701,10 @@ bool vkd3d_driver_id_wraps_ssbo_32bit_before_robustness(VkDriverId driver_id)
         !vkd3d_debug_control_is_test_suite())
         return true;
 
+    /* Borealis wraps 32-bit SSBO byte offsets before check_in_bounds(). */
+    if ((uint32_t)driver_id == VKD3D_DRIVER_ID_AURORA_BOREALIS)
+        return true;
+
     switch (driver_id)
     {
         case VK_DRIVER_ID_AMD_OPEN_SOURCE:
@@ -696,8 +714,10 @@ bool vkd3d_driver_id_wraps_ssbo_32bit_before_robustness(VkDriverId driver_id)
         case VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS:
         case VK_DRIVER_ID_MESA_NVK:
         case VK_DRIVER_ID_NVIDIA_PROPRIETARY:
+        case VK_DRIVER_ID_MESA_HONEYKRISP:
             /* The major desktop vendors all seem to have same behavior.
              * NVIDIA is somewhat surprising given how they do robustness, but tests don't lie.
+             * Borealis/Honeykrisp wraps 32-bit SSBO byte offsets before check_in_bounds().
              * Quirky behavior given how OpAccessChain is defined, but it's actually the most convenient interpretation,
              * and maps well to D3D12. */
             return true;
@@ -745,6 +765,20 @@ bool vkd3d_application_attempts_complex_multiview(void)
 
 VKD3D_DEBUG_CONTROL_BEHAVIOR_FLAGS vkd3d_debug_control_get_behavior_flags(void);
 
+bool d3d12_device_uses_borealis_queue_policy(const struct d3d12_device *device)
+{
+    /* Borealis reports this driver name on every Apple GPU it drives. No GPU
+     * generation is excluded: every Apple GPU is a tiler, the shared queue
+     * only changes devices that expose several queues but no compute-only
+     * family, and the layout change only applies where the driver exposes
+     * unified image layouts.
+     * The driver ID is not the key, since Borealis reports either
+     * VK_DRIVER_ID_MESA_HONEYKRISP or its own ID depending on its
+     * configuration. */
+    return !VKD3D_CONFIG_FLAG_IS_SET(SKIP_DRIVER_WORKAROUNDS) &&
+            !strcmp(device->device_info.vulkan_1_2_properties.driverName, "Borealis");
+}
+
 void d3d12_device_init_workarounds(struct d3d12_device *device)
 {
     uint32_t major, minor, patch;
@@ -786,6 +820,28 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
         case VK_DRIVER_ID_VULKAN_SC_EMULATION_ON_VULKAN:
         default:
             break;
+    }
+
+    if (d3d12_device_uses_borealis_queue_policy(device))
+    {
+        /* Use render-pass-local barriers instead of suspending rendering
+         * across command lists. Set them under either Borealis driver ID,
+         * since only the Honeykrisp ID enables them above. */
+        device->workarounds.tiler_renderpass_barriers = true;
+        device->workarounds.tiler_suspend_resume = false;
+        INFO("Using the Borealis queue policy, render-pass barriers and explicit image layouts.\n");
+    }
+
+    /* Apple GPUs order fragment shader interlocks by covered sample, so Borealis
+     * exposes sample interlock only. Run ROVs with sample interlock there, or on any
+     * such device with VKD3D_CONFIG=rov_sample_interlock: exact for single-sampled
+     * pipelines, and unordered across disjoint coverage of one pixel with MSAA. */
+    if (device->device_info.fragment_shader_interlock_features.fragmentShaderSampleInterlock &&
+            !device->device_info.fragment_shader_interlock_features.fragmentShaderPixelInterlock &&
+            (VKD3D_CONFIG_FLAG_IS_SET(ROV_SAMPLE_INTERLOCK) || d3d12_device_uses_borealis_queue_policy(device)))
+    {
+        device->workarounds.quirks.global_quirks |= VKD3D_SHADER_QUIRK_ROV_SAMPLE_INTERLOCK;
+        INFO("Running rasterizer ordered views with sample interlock.\n");
     }
 
     /* For testing purposes, allow us to exercise all code paths on all GPUs. */
