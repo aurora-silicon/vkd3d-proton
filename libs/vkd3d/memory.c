@@ -1271,6 +1271,36 @@ static HRESULT vkd3d_allocation_assign_gpu_address(struct vkd3d_memory_allocatio
     return S_OK;
 }
 
+static void vkd3d_allocation_assign_synthetic_gpu_address(struct vkd3d_memory_allocation *allocation,
+        struct vkd3d_memory_allocator *allocator, VkDeviceSize requested_alignment)
+{
+    VkDeviceSize alignment = max(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, requested_alignment);
+    VkDeviceSize span;
+    uint64_t cur, aligned, next, prev;
+
+    if (!alignment || (alignment & (alignment - 1)))
+        alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+
+    span = align64(max(allocation->resource.size, alignment), alignment);
+
+    cur = vkd3d_atomic_uint64_load_explicit(&allocator->next_synthetic_va, vkd3d_memory_order_relaxed);
+    for (;;)
+    {
+        aligned = align64(cur, alignment);
+        next = aligned + span;
+        prev = vkd3d_atomic_uint64_compare_exchange(&allocator->next_synthetic_va,
+                cur, next, vkd3d_memory_order_relaxed, vkd3d_memory_order_relaxed);
+        if (prev == cur)
+            break;
+        cur = prev;
+    }
+
+    allocation->resource.va = aligned;
+
+    if (!(allocation->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH))
+        vkd3d_va_map_insert(&allocator->va_map, &allocation->resource);
+}
+
 static void *vkd3d_allocate_write_watch_pointer(const D3D12_HEAP_PROPERTIES *properties, VkDeviceSize size)
 {
 #ifdef _WIN32
@@ -1352,7 +1382,8 @@ static void vkd3d_memory_allocation_free(const struct vkd3d_memory_allocation *a
     if (allocation->flags & VKD3D_ALLOCATION_FLAG_ALLOW_WRITE_WATCH)
         vkd3d_free_write_watch_pointer(allocation->cpu_address);
 
-    if ((allocation->flags & VKD3D_ALLOCATION_FLAG_GPU_ADDRESS) && allocation->resource.va &&
+    if ((allocation->flags & (VKD3D_ALLOCATION_FLAG_GPU_ADDRESS | VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS)) &&
+            allocation->resource.va &&
             !(allocation->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH))
     {
         vkd3d_va_map_remove(&allocator->va_map, &allocation->resource);
@@ -1713,6 +1744,12 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
                      required_alignment, allocation->resource.va + allocation->realignment_offset);
             }
         }
+        else if (allocation->flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS)
+        {
+            assert(allocation->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER);
+            vkd3d_allocation_assign_synthetic_gpu_address(allocation, allocator,
+                    info->memory_requirements.alignment);
+        }
     }
 
     allocation->resource.cookie = vkd3d_allocate_cookie();
@@ -2062,6 +2099,7 @@ HRESULT vkd3d_memory_allocator_init(struct vkd3d_memory_allocator *allocator, st
         return hresult_from_errno(rc);
 
     vkd3d_va_map_init(&allocator->va_map);
+    allocator->next_synthetic_va = VKD3D_SYNTHETIC_VA_BASE;
     return S_OK;
 }
 
@@ -2085,6 +2123,7 @@ static HRESULT vkd3d_memory_allocator_try_add_chunk(struct vkd3d_memory_allocato
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, uint32_t type_mask,
         VkMemoryPropertyFlags optional_properties,
         VkBufferUsageFlags2KHR explicit_global_buffer_usage,
+        bool synthetic_gpu_address,
         VkDeviceSize minimum_size,
         struct vkd3d_memory_chunk **chunk)
 {
@@ -2115,6 +2154,8 @@ static HRESULT vkd3d_memory_allocator_try_add_chunk(struct vkd3d_memory_allocato
          * on whether or not this is a buffer heap or not. */
         alloc_info.flags |= VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER;
         alloc_info.explicit_global_buffer_usage = explicit_global_buffer_usage;
+        if (synthetic_gpu_address)
+            alloc_info.flags |= VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS;
     }
 
     /* Should normally request aligned GPU address for chunks, but it creates
@@ -2140,6 +2181,7 @@ static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory
         VkMemoryPropertyFlags optional_properties,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         VkBufferUsageFlags2KHR explicit_global_buffer_usage,
+        bool synthetic_gpu_address,
         struct vkd3d_memory_allocation *allocation)
 {
     const D3D12_HEAP_FLAGS heap_flag_mask = ~(D3D12_HEAP_FLAG_CREATE_NOT_ZEROED |
@@ -2163,9 +2205,10 @@ static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory
         /* Match heap type so that we know we get the appropriate memory property flags.
          * These types are normalized, so that different CUSTOM heaps will be considered to be different heap types.
          * Beyond that, there's just a distinction which explicit global buffer usage we have.
-         * In practice, we're toggling between BUFFER heaps and non-BUFFER heaps here. */
+         * In practice, we're toggling between BUFFER heaps, TRANSFER_DST-only READBACK heaps, and non-BUFFER heaps here. */
         if (chunk->allocation.heap_type != normalized_heap_type ||
-                chunk->allocation.explicit_global_buffer_usage != explicit_global_buffer_usage)
+                chunk->allocation.explicit_global_buffer_usage != explicit_global_buffer_usage ||
+                !!(chunk->allocation.flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS) != synthetic_gpu_address)
             continue;
 
         /* Filter out unsupported memory types */
@@ -2180,7 +2223,7 @@ static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory
      * before the caller falls back to potentially slower memory */
     if (FAILED(hr = vkd3d_memory_allocator_try_add_chunk(allocator, device, heap_properties,
             heap_flags, type_mask, optional_properties,
-            explicit_global_buffer_usage, memory_requirements->size, &chunk)))
+            explicit_global_buffer_usage, synthetic_gpu_address, memory_requirements->size, &chunk)))
         return hr;
 
     return vkd3d_memory_chunk_allocate_range(chunk, memory_requirements, allocation);
@@ -2213,27 +2256,46 @@ static HRESULT vkd3d_suballocate_memory(struct d3d12_device *device, struct vkd3
 {
     const VkMemoryPropertyFlags optional_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     VkMemoryRequirements memory_requirements = info->memory_requirements;
-    uint32_t required_mask, optional_mask;
+    uint32_t required_mask, optional_mask, preferred_mask, host_visible_mask;
     VkMemoryPropertyFlags type_flags;
     HRESULT hr;
 
     if (FAILED(hr = vkd3d_select_memory_flags(device, &info->heap_properties, &type_flags)))
         return hr;
 
+    /* Respect per-resource-category memory type restrictions before matching
+     * existing chunks (e.g. Borealis exposes a buffer-only cached DEVICE_LOCAL
+     * type that is excluded from image memoryTypeBits, so Tier-2 mixed heaps
+     * must not suballocate from buffer-only chunks). */
+    if (!(info->flags & VKD3D_ALLOCATION_FLAG_DEDICATED))
+        memory_requirements.memoryTypeBits &= vkd3d_select_memory_types(device, &info->heap_properties, info->heap_flags, false);
+
     /* Prefer device-local memory if allowed for this allocation */
     required_mask = vkd3d_find_memory_types_with_flags(device, type_flags & ~optional_flags);
     optional_mask = vkd3d_find_memory_types_with_flags(device, type_flags);
+    preferred_mask = optional_mask;
+
+    /* Mirror vkd3d_try_allocate_device_memory(): when host-visible memory is
+     * not requested and a pure device-local type is valid for this resource
+     * category, avoid reusing an existing host-visible chunk. */
+    if (!(type_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+    {
+        host_visible_mask = vkd3d_find_memory_types_with_flags(device, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        if ((preferred_mask & memory_requirements.memoryTypeBits) & ~host_visible_mask)
+            preferred_mask &= ~host_visible_mask;
+    }
 
     pthread_mutex_lock(&allocator->mutex);
 
     /* For cached-coherent, it's possible the implementation simply does not have any of those.
      * Fallback to plain COHERENT, which must be supported.
      * DEVICE_LOCAL and CACHED are never used together by application memory, so we can disable both in one go safely. */
-    if (optional_mask)
+    if (preferred_mask)
     {
         hr = vkd3d_memory_allocator_try_suballocate_memory(allocator, device,
-                &memory_requirements, optional_mask, 0, &info->heap_properties,
-                info->heap_flags, info->explicit_global_buffer_usage, allocation);
+                &memory_requirements, preferred_mask, 0, &info->heap_properties,
+                info->heap_flags, info->explicit_global_buffer_usage,
+                !!(info->flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS), allocation);
     }
     else
     {
@@ -2247,7 +2309,7 @@ static HRESULT vkd3d_suballocate_memory(struct d3d12_device *device, struct vkd3
                 &memory_requirements, required_mask & ~optional_mask,
                 optional_flags,
                 &info->heap_properties, info->heap_flags, info->explicit_global_buffer_usage,
-                allocation);
+                !!(info->flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS), allocation);
     }
 
     pthread_mutex_unlock(&allocator->mutex);
@@ -2468,6 +2530,24 @@ HRESULT vkd3d_allocate_heap_memory(struct d3d12_device *device, struct vkd3d_mem
             (alloc_info.flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER))
     {
         alloc_info.explicit_global_buffer_usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    }
+
+    /* D3D12_HEAP_TYPE_READBACK resources are restricted to buffers locked to COPY_DEST
+     * state and are never read by GPU shaders or COPY_SOURCE. When opted in via
+     * VKD3D_CONFIG=readback_no_bda, keeping their global buffer TRANSFER_DST-only on
+     * dedicated READBACK chunks lets drivers prove query copies and transfers into
+     * readback memory cannot alias GPU-readable storage, while a synthetic VA keeps
+     * GetGPUVirtualAddress(), WriteBufferImmediate(), and RTAS postbuild info va_map
+     * lookups working. */
+    if (VKD3D_CONFIG_FLAG_IS_SET(READBACK_NO_BDA) &&
+            info->heap_desc.Properties.Type == D3D12_HEAP_TYPE_READBACK &&
+            !(info->heap_desc.Flags & (D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) &&
+            !info->host_ptr &&
+            (alloc_info.flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER) &&
+            !alloc_info.explicit_global_buffer_usage)
+    {
+        alloc_info.explicit_global_buffer_usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        alloc_info.flags |= VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS;
     }
 
     if (is_cpu_accessible_system_memory_heap(&info->heap_desc.Properties))

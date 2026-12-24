@@ -599,6 +599,13 @@ enum vkd3d_shader_target_extension
 
 #define VKD3D_SHADER_QUIRK_LEGACY_MEMORY_MODEL_COHERENT_IMAGES (1ull << 42)
 
+/* Downstream: top bit, to stay clear of upstream allocations.
+ * Run rasterizer ordered views with sample interlock on devices that only order
+ * fragment shader interlocks by covered sample. With one rasterizer sample this is
+ * exactly pixel ordering. With MSAA, pixel-rate invocations that cover disjoint
+ * samples of one pixel are not ordered against each other. */
+#define VKD3D_SHADER_QUIRK_ROV_SAMPLE_INTERLOCK (1ull << 63)
+
 typedef uint64_t vkd3d_shader_quirks_t;
 
 struct vkd3d_shader_quirk_hash

@@ -4716,3 +4716,115 @@ void test_copy_block_spam(void)
     ID3D12QueryHeap_Release(query_heap);
     destroy_test_context(&context);
 }
+
+void test_copy_texture_common_raw_hazard(void)
+{
+    D3D12_TEXTURE_COPY_LOCATION src_loc, dst_loc;
+    ID3D12Resource *src_tex, *mid_tex, *dst_tex;
+    ID3D12Resource *upload, *readback;
+    struct test_context_desc desc;
+    struct test_context context;
+    uint32_t *upload_data;
+    uint32_t *mapped;
+    unsigned int x, y;
+    HRESULT hr;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_pipeline = true;
+    desc.no_render_target = true;
+    desc.no_root_signature = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    /* 64x64 R32_UINT texture = 256-byte row pitch (already aligned to D3D12_TEXTURE_DATA_PITCH_ALIGNMENT). */
+    src_tex = create_default_texture2d(context.device, 64, 64, 1, 1, DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    mid_tex = create_default_texture2d(context.device, 64, 64, 1, 1, DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    dst_tex = create_default_texture2d(context.device, 64, 64, 1, 1, DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+
+    upload_data = calloc(64 * 64, sizeof(*upload_data));
+    ok(upload_data != NULL, "Failed to allocate upload data.\n");
+    for (y = 0; y < 64; y++)
+        for (x = 0; x < 64; x++)
+            upload_data[y * 64 + x] = 0xa5000000u | (y << 8) | x;
+
+    upload = create_upload_buffer(context.device, 64 * 64 * sizeof(uint32_t), upload_data);
+    readback = create_readback_buffer(context.device, 64 * 64 * sizeof(uint32_t));
+
+    /* Upload -> src_tex (COMMON -> COPY_DEST implicit promotion). */
+    memset(&src_loc, 0, sizeof(src_loc));
+    src_loc.pResource = upload;
+    src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src_loc.PlacedFootprint.Offset = 0;
+    src_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_UINT;
+    src_loc.PlacedFootprint.Footprint.Width = 64;
+    src_loc.PlacedFootprint.Footprint.Height = 64;
+    src_loc.PlacedFootprint.Footprint.Depth = 1;
+    src_loc.PlacedFootprint.Footprint.RowPitch = 64 * sizeof(uint32_t);
+
+    memset(&dst_loc, 0, sizeof(dst_loc));
+    dst_loc.pResource = src_tex;
+    dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst_loc.SubresourceIndex = 0;
+    ID3D12GraphicsCommandList_CopyTextureRegion(context.list, &dst_loc, 0, 0, 0, &src_loc, NULL);
+
+    /* Image-to-image RAW hazard on src_tex without an intervening barrier (COMMON promotion). */
+    ID3D12GraphicsCommandList_CopyResource(context.list, mid_tex, src_tex);
+
+    /* Second image-to-image RAW hazard via CopyTextureRegion. */
+    memset(&src_loc, 0, sizeof(src_loc));
+    src_loc.pResource = mid_tex;
+    src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src_loc.SubresourceIndex = 0;
+    dst_loc.pResource = dst_tex;
+    dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst_loc.SubresourceIndex = 0;
+    ID3D12GraphicsCommandList_CopyTextureRegion(context.list, &dst_loc, 0, 0, 0, &src_loc, NULL);
+
+    /* Image-to-buffer RAW hazard on dst_tex without an intervening barrier. */
+    src_loc.pResource = dst_tex;
+    memset(&dst_loc, 0, sizeof(dst_loc));
+    dst_loc.pResource = readback;
+    dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst_loc.PlacedFootprint.Offset = 0;
+    dst_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_UINT;
+    dst_loc.PlacedFootprint.Footprint.Width = 64;
+    dst_loc.PlacedFootprint.Footprint.Height = 64;
+    dst_loc.PlacedFootprint.Footprint.Depth = 1;
+    dst_loc.PlacedFootprint.Footprint.RowPitch = 64 * sizeof(uint32_t);
+    ID3D12GraphicsCommandList_CopyTextureRegion(context.list, &dst_loc, 0, 0, 0, &src_loc, NULL);
+
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(SUCCEEDED(hr), "Failed to close command list, hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+
+    mapped = NULL;
+    hr = ID3D12Resource_Map(readback, 0, NULL, (void **)&mapped);
+    ok(SUCCEEDED(hr), "Failed to map readback buffer, hr %#x.\n", (int)hr);
+    for (y = 0; y < 64; y++)
+    {
+        for (x = 0; x < 64; x++)
+        {
+            uint32_t expected = upload_data[y * 64 + x];
+            uint32_t got = mapped[y * 64 + x];
+            if (got != expected)
+            {
+                ok(false, "Got %#x at (%u, %u), expected %#x.\n", got, x, y, expected);
+                y = 64;
+                break;
+            }
+        }
+    }
+    ID3D12Resource_Unmap(readback, 0, NULL);
+
+    free(upload_data);
+    ID3D12Resource_Release(readback);
+    ID3D12Resource_Release(upload);
+    ID3D12Resource_Release(dst_tex);
+    ID3D12Resource_Release(mid_tex);
+    ID3D12Resource_Release(src_tex);
+    destroy_test_context(&context);
+}

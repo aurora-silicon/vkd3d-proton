@@ -2971,6 +2971,7 @@ static HRESULT d3d12_device_create_vkd3d_queues(struct d3d12_device *device,
             hr = E_OUTOFMEMORY;
             goto out_destroy_queues;
         }
+        device->queue_families[i] = info;
 
         info->queue_count = queue_info->vk_queue_create_info[k++].queueCount;
 
@@ -2982,6 +2983,7 @@ static HRESULT d3d12_device_create_vkd3d_queues(struct d3d12_device *device,
 
         if (!(info->queues = vkd3d_calloc(info->queue_count, sizeof(*info->queues))))
         {
+            info->queue_count = 0;
             hr = E_OUTOFMEMORY;
             goto out_destroy_queues;
         }
@@ -3142,6 +3144,25 @@ static HRESULT vkd3d_select_queues(const struct d3d12_device *device,
         info->family_index[VKD3D_QUEUE_FAMILY_TRANSFER] = info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE];
 
     info->family_index[VKD3D_QUEUE_FAMILY_INTERNAL_COMPUTE] = info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE];
+
+    /* Under the Borealis policy, the normal graphics, compute and copy paths
+     * share one Vulkan queue unless the driver exposes a compute queue family
+     * without graphics. Borealis exposes compute-only and transfer-only
+     * families backed by the same kernel queue implementation when the kernel
+     * runs independent GPU queues. Route D3D12 copy queues to the compute-only
+     * family rather than the transfer-only family so copy-queue timestamp
+     * queries and compute-assisted copies execute natively on the family
+     * without transfer-only fallback queues, while compute and copy work still
+     * run on the GPU alongside graphics work instead of between it. */
+    if (d3d12_device_uses_borealis_queue_policy(device))
+    {
+        if (info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE] == info->family_index[VKD3D_QUEUE_FAMILY_GRAPHICS])
+            single_queue = true;
+        else if (!single_queue)
+            info->family_index[VKD3D_QUEUE_FAMILY_TRANSFER] = info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE];
+        INFO("Borealis queue policy: %s.\n", single_queue ? "one shared queue" :
+                "separate graphics and compute/copy queues");
+    }
 
     if (single_queue)
     {
@@ -6038,6 +6059,27 @@ static inline void d3d12_device_copy_descriptors(struct d3d12_device *device,
 
     increment = d3d12_device_get_descriptor_handle_increment_size(device, descriptor_heap_type);
 
+#ifndef VKD3D_ENABLE_DESCRIPTOR_QA
+    if (dst_descriptor_range_count == 1 && src_descriptor_range_count > 1 &&
+            dst_descriptor_range_sizes && dst_descriptor_range_sizes[0] == src_descriptor_range_count &&
+            (descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+            descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) &&
+            !d3d12_device_use_embedded_mutable_descriptors(device) &&
+            (d3d12_desc_decode_va(dst_descriptor_range_offsets[0].ptr).heap->desc.Flags &
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+    {
+        for (src_range_idx = 0; src_descriptor_range_sizes && src_range_idx < src_descriptor_range_count; ++src_range_idx)
+            if (src_descriptor_range_sizes[src_range_idx] != 1)
+                break;
+        if (!src_descriptor_range_sizes || src_range_idx == src_descriptor_range_count)
+        {
+            d3d12_desc_gather(device, dst_descriptor_range_offsets[0], src_descriptor_range_offsets,
+                    src_descriptor_range_count, increment, descriptor_heap_type);
+            return;
+        }
+    }
+#endif
+
     dst_range_idx = dst_idx = 0;
     src_range_idx = src_idx = 0;
     while (dst_range_idx < dst_descriptor_range_count && src_range_idx < src_descriptor_range_count)
@@ -6316,6 +6358,136 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_descriptor_buff
                 1, &src_descriptor_range_offset, &descriptor_count,
                 descriptor_heap_type);
     }
+}
+
+static inline void d3d12_device_copy_descriptors_simple_descriptor_buffer_128_split(d3d12_device_iface *iface,
+        UINT descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
+        const D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
+        D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type, size_t raw_stride, size_t sampler_stride)
+{
+    /* Optimized Borealis path: 128-byte typed mutable set, 16- or 32-byte raw
+     * UBO/SSBO mutable set, and 128- or 64-byte sampler set. */
+
+    struct d3d12_device *device;
+    struct d3d12_desc_split dst;
+    struct d3d12_desc_split src;
+
+    TRACE("iface %p, descriptor_count %u, dst_descriptor_range_offset %#zx, "
+          "src_descriptor_range_offset %#zx, descriptor_heap_type %#x.\n",
+            iface, descriptor_count, dst_descriptor_range_offset.ptr, src_descriptor_range_offset.ptr,
+            descriptor_heap_type);
+
+    if (VKD3D_EXPECT_TRUE(descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+            descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER))
+    {
+        dst = d3d12_desc_decode_va(dst_descriptor_range_offset.ptr);
+        src = d3d12_desc_decode_va(src_descriptor_range_offset.ptr);
+    }
+
+    if (VKD3D_EXPECT_TRUE(descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV))
+    {
+        const uint8_t *src_set0, *src_set1;
+        const VkDeviceAddress *src_va;
+        uint8_t *dst_set0, *dst_set1;
+        VkDeviceAddress *dst_va;
+
+        dst_set0 = dst.heap->fast_pointer_bank[0];
+        dst_set1 = dst.heap->fast_pointer_bank[1];
+        dst_va = dst.heap->fast_pointer_bank[2];
+        src_set0 = src.heap->fast_pointer_bank[0];
+        src_set1 = src.heap->fast_pointer_bank[1];
+        src_va = src.heap->fast_pointer_bank[2];
+
+        dst_set0 += (size_t)dst.offset * 128;
+        dst_set1 += (size_t)dst.offset * raw_stride;
+        src_set0 += (size_t)src.offset * 128;
+        src_set1 += (size_t)src.offset * raw_stride;
+
+        if (VKD3D_EXPECT_TRUE(descriptor_count == 1))
+        {
+            vkd3d_memcpy_aligned_cached(dst_set0, src_set0, 128);
+            if (raw_stride == 16)
+                vkd3d_memcpy_aligned_16_cached(dst_set1, src_set1);
+            else
+                vkd3d_memcpy_aligned_32_cached(dst_set1, src_set1);
+            *dst.view = *src.view;
+            *dst.types = *src.types;
+            dst_va[dst.offset] = src_va[src.offset];
+        }
+        else
+        {
+            vkd3d_memcpy_aligned_cached(dst_set0, src_set0, (size_t)128 * descriptor_count);
+            vkd3d_memcpy_aligned_cached(dst_set1, src_set1, raw_stride * descriptor_count);
+            memcpy(dst_va + dst.offset, src_va + src.offset, sizeof(*dst_va) * descriptor_count);
+            memcpy(dst.view, src.view, sizeof(*dst.view) * descriptor_count);
+            memcpy(dst.types, src.types, sizeof(*dst.types) * descriptor_count);
+        }
+    }
+    else if (descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+    {
+        const uint8_t *src_sampler = src.heap->fast_pointer_bank[0];
+        uint8_t *dst_sampler = dst.heap->fast_pointer_bank[0];
+
+        src_sampler += (size_t)src.offset * sampler_stride;
+        dst_sampler += (size_t)dst.offset * sampler_stride;
+
+        if (VKD3D_EXPECT_TRUE(descriptor_count == 1))
+        {
+            vkd3d_memcpy_aligned_cached(dst_sampler, src_sampler, sampler_stride);
+            *dst.view = *src.view;
+            *dst.types = *src.types;
+        }
+        else
+        {
+            vkd3d_memcpy_aligned_cached(dst_sampler, src_sampler, sampler_stride * descriptor_count);
+            memcpy(dst.view, src.view, sizeof(*dst.view) * descriptor_count);
+            memcpy(dst.types, src.types, sizeof(*dst.types) * descriptor_count);
+        }
+    }
+    else
+    {
+        device = unsafe_impl_from_ID3D12Device(iface);
+        d3d12_device_copy_descriptors(device,
+                1, &dst_descriptor_range_offset, &descriptor_count,
+                1, &src_descriptor_range_offset, &descriptor_count,
+                descriptor_heap_type);
+    }
+}
+
+static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_descriptor_buffer_128_16_128(d3d12_device_iface *iface,
+        UINT descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
+        const D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
+        D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type)
+{
+    d3d12_device_copy_descriptors_simple_descriptor_buffer_128_split(iface, descriptor_count,
+            dst_descriptor_range_offset, src_descriptor_range_offset, descriptor_heap_type, 16, 128);
+}
+
+static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_descriptor_buffer_128_16_64(d3d12_device_iface *iface,
+        UINT descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
+        const D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
+        D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type)
+{
+    d3d12_device_copy_descriptors_simple_descriptor_buffer_128_split(iface, descriptor_count,
+            dst_descriptor_range_offset, src_descriptor_range_offset, descriptor_heap_type, 16, 64);
+}
+
+static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_descriptor_buffer_128_32_128(d3d12_device_iface *iface,
+        UINT descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
+        const D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
+        D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type)
+{
+    d3d12_device_copy_descriptors_simple_descriptor_buffer_128_split(iface, descriptor_count,
+            dst_descriptor_range_offset, src_descriptor_range_offset, descriptor_heap_type, 32, 128);
+}
+
+static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_descriptor_buffer_128_32_64(d3d12_device_iface *iface,
+        UINT descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
+        const D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
+        D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type)
+{
+    d3d12_device_copy_descriptors_simple_descriptor_buffer_128_split(iface, descriptor_count,
+            dst_descriptor_range_offset, src_descriptor_range_offset, descriptor_heap_type, 32, 64);
 }
 
 static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_packed(d3d12_device_iface *iface,
@@ -7146,13 +7318,11 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
         {
             VkDeviceMemory memory = VK_NULL_HANDLE;
             D3D12_RESIDENCY_PRIORITY priority;
-            ID3D12Resource *resource_iface;
-            ID3D12Heap *heap_iface;
+            struct d3d12_resource *resource_object;
+            struct d3d12_heap *heap_object;
 
-            if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Heap, (void**)&heap_iface)))
+            if ((heap_object = unsafe_impl_from_ID3D12Pageable_heap(objects[i])))
             {
-                struct d3d12_heap *heap_object = impl_from_ID3D12Heap(heap_iface);
-
                 if (heap_object->priority.allows_dynamic_residency)
                 {
                     memory = heap_object->allocation.device_allocation.vk_memory;
@@ -7161,13 +7331,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
                     heap_object->priority.residency_count++;
                     spinlock_release(&heap_object->priority.spinlock);
                 }
-
-                ID3D12Heap_Release(heap_iface);
             }
-            else if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Resource, (void**)&resource_iface)))
+            else if ((resource_object = unsafe_impl_from_ID3D12Pageable_resource(objects[i])))
             {
-                struct d3d12_resource *resource_object = impl_from_ID3D12Resource(resource_iface);
-
                 if (resource_object->priority.allows_dynamic_residency)
                 {
                     memory = resource_object->mem.device_allocation.vk_memory;
@@ -7176,8 +7342,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
                     resource_object->priority.residency_count++;
                     spinlock_release(&resource_object->priority.spinlock);
                 }
-
-                ID3D12Resource_Release(resource_iface);
             }
 
             if (memory)
@@ -7222,14 +7386,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
         for (i = 0; i < object_count; i++)
         {
             VkDeviceMemory memory = VK_NULL_HANDLE;
-            ID3D12Resource *resource_iface;
+            struct d3d12_resource *resource_object;
             bool now_evicted = false;
-            ID3D12Heap *heap_iface;
+            struct d3d12_heap *heap_object;
 
-            if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Heap, (void**)&heap_iface)))
+            if ((heap_object = unsafe_impl_from_ID3D12Pageable_heap(objects[i])))
             {
-                struct d3d12_heap *heap_object = impl_from_ID3D12Heap(heap_iface);
-
                 if (heap_object->priority.allows_dynamic_residency)
                 {
                     memory = heap_object->allocation.device_allocation.vk_memory;
@@ -7237,13 +7399,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
                     now_evicted = (0 == --heap_object->priority.residency_count);
                     spinlock_release(&heap_object->priority.spinlock);
                 }
-
-                ID3D12Heap_Release(heap_iface);
             }
-            else if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Resource, (void**)&resource_iface)))
+            else if ((resource_object = unsafe_impl_from_ID3D12Pageable_resource(objects[i])))
             {
-                struct d3d12_resource *resource_object = impl_from_ID3D12Resource(resource_iface);
-
                 if (resource_object->priority.allows_dynamic_residency)
                 {
                     memory = resource_object->mem.device_allocation.vk_memory;
@@ -7251,8 +7409,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
                     now_evicted = (0 == --resource_object->priority.residency_count);
                     spinlock_release(&resource_object->priority.spinlock);
                 }
-
-                ID3D12Resource_Release(resource_iface);
             }
 
             if (memory && now_evicted)
@@ -7571,13 +7727,11 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetResidencyPriority(d3d12_device_
         {
             D3D12_RESIDENCY_PRIORITY priority = priorities[i];
             VkDeviceMemory memory = VK_NULL_HANDLE;
-            ID3D12Resource *resource_iface;
-            ID3D12Heap *heap_iface;
+            struct d3d12_resource *resource_object;
+            struct d3d12_heap *heap_object;
 
-            if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Heap, (void**)&heap_iface)))
+            if ((heap_object = unsafe_impl_from_ID3D12Pageable_heap(objects[i])))
             {
-                struct d3d12_heap *heap_object = impl_from_ID3D12Heap(heap_iface);
-
                 if (heap_object->priority.allows_dynamic_residency)
                 {
                     spinlock_acquire(&heap_object->priority.spinlock);
@@ -7588,13 +7742,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetResidencyPriority(d3d12_device_
                     }
                     spinlock_release(&heap_object->priority.spinlock);
                 }
-
-                ID3D12Heap_Release(heap_iface);
             }
-            else if (SUCCEEDED(ID3D12Pageable_QueryInterface(objects[i], &IID_ID3D12Resource, (void**)&resource_iface)))
+            else if ((resource_object = unsafe_impl_from_ID3D12Pageable_resource(objects[i])))
             {
-                struct d3d12_resource *resource_object = impl_from_ID3D12Resource(resource_iface);
-
                 if (resource_object->priority.allows_dynamic_residency)
                 {
                     spinlock_acquire(&resource_object->priority.spinlock);
@@ -7605,8 +7755,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetResidencyPriority(d3d12_device_
                     }
                     spinlock_release(&resource_object->priority.spinlock);
                 }
-
-                ID3D12Resource_Release(resource_iface);
             }
 
             if (memory)
@@ -8991,6 +9139,10 @@ VKD3D_DECLARE_D3D12_DEVICE_VARIANT(embedded_generic, embedded, embedded_generic)
 /* Optimized descriptor buffer paths. */
 VKD3D_DECLARE_D3D12_DEVICE_VARIANT(descriptor_buffer_16_16_4, default, descriptor_buffer_16_16_4);
 VKD3D_DECLARE_D3D12_DEVICE_VARIANT(descriptor_buffer_64_64_32, default, descriptor_buffer_64_64_32);
+VKD3D_DECLARE_D3D12_DEVICE_VARIANT(descriptor_buffer_128_16_128, default, descriptor_buffer_128_16_128);
+VKD3D_DECLARE_D3D12_DEVICE_VARIANT(descriptor_buffer_128_16_64, default, descriptor_buffer_128_16_64);
+VKD3D_DECLARE_D3D12_DEVICE_VARIANT(descriptor_buffer_128_32_128, default, descriptor_buffer_128_32_128);
+VKD3D_DECLARE_D3D12_DEVICE_VARIANT(descriptor_buffer_128_32_64, default, descriptor_buffer_128_32_64);
 
 static struct d3d12_device *impl_from_ID3D12DeviceConfiguration1(ID3D12DeviceConfiguration1 *iface)
 {
@@ -9307,7 +9459,7 @@ static D3D12_SAMPLER_FEEDBACK_TIER d3d12_device_determine_sampler_feedback_tier(
     return D3D12_SAMPLER_FEEDBACK_TIER_0_9;
 }
 
-static uint32_t d3d12_device_get_max_view_descriptor_buffer_count(struct d3d12_device *device)
+uint32_t d3d12_device_get_view_descriptor_buffer_capacity(const struct d3d12_device *device)
 {
     const VkPhysicalDeviceDescriptorBufferPropertiesEXT *props = &device->device_info.descriptor_buffer_properties;
     const VkPhysicalDeviceVulkan12Properties *limits = &device->device_info.vulkan_1_2_properties;
@@ -9315,11 +9467,15 @@ static uint32_t d3d12_device_get_max_view_descriptor_buffer_count(struct d3d12_d
      * at most 64 descriptors each, plus the descriptor QA pad descriptor. */
     const uint32_t reserved_count = VKD3D_BINDLESS_SET_MAX_EXTRA_BINDINGS * 64 +
             VKD3D_DESCRIPTOR_DEBUG_NUM_PAD_DESCRIPTORS;
+    uint32_t mutable_size = vkd3d_bindless_get_mutable_descriptor_type_size(device);
     VkDeviceSize count;
+
+    if (!mutable_size)
+        return 0;
 
     /* Worst case, raw and typed views live side by side in two sets of the same
      * descriptor buffer (MUTABLE_TYPE_SPLIT_RAW_TYPED without embedding). */
-    count = props->maxResourceDescriptorBufferRange / (2 * vkd3d_bindless_get_mutable_descriptor_type_size(device));
+    count = props->maxResourceDescriptorBufferRange / (2 * (VkDeviceSize)mutable_size);
 
     /* The mutable binding counts against the limit of every type it can hold,
      * for the set and for each stage, since it is visible to all stages. */
@@ -9333,11 +9489,18 @@ static uint32_t d3d12_device_get_max_view_descriptor_buffer_count(struct d3d12_d
     count = min(count, limits->maxPerStageDescriptorUpdateAfterBindStorageImages);
     count = min(count, limits->maxPerStageUpdateAfterBindResources);
 
-    if (count < VKD3D_MIN_VIEW_DESCRIPTOR_COUNT + reserved_count)
-        return VKD3D_MIN_VIEW_DESCRIPTOR_COUNT;
+    if (count <= reserved_count)
+        return 0;
 
     /* Don't report ridiculously large numbers here for safety, same as the descriptor heap path. */
-    return min(16000000, count - reserved_count);
+    return (uint32_t)min(UINT64_C(16000000), count - reserved_count);
+}
+
+static uint32_t d3d12_device_get_max_view_descriptor_buffer_count(const struct d3d12_device *device)
+{
+    uint32_t count = d3d12_device_get_view_descriptor_buffer_capacity(device);
+
+    return max((uint32_t)VKD3D_MIN_VIEW_DESCRIPTOR_COUNT, count);
 }
 
 uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device, D3D12_DESCRIPTOR_HEAP_TYPE heap_type)
@@ -9453,8 +9616,9 @@ static void d3d12_device_caps_init_feature_options(struct d3d12_device *device)
     options->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
     options->PSSpecifiedStencilRefSupported = vk_info->EXT_shader_stencil_export;
     options->TypedUAVLoadAdditionalFormats = d3d12_device_determine_additional_typed_uav_support(device);
-    options->ROVsSupported = device->device_info.fragment_shader_interlock_features.fragmentShaderPixelInterlock &&
-            device->device_info.fragment_shader_interlock_features.fragmentShaderSampleInterlock;
+    options->ROVsSupported = device->device_info.fragment_shader_interlock_features.fragmentShaderSampleInterlock &&
+            (device->device_info.fragment_shader_interlock_features.fragmentShaderPixelInterlock ||
+             (device->workarounds.quirks.global_quirks & VKD3D_SHADER_QUIRK_ROV_SAMPLE_INTERLOCK));
     options->ConservativeRasterizationTier = d3d12_device_determine_conservative_rasterization_tier(device);
     options->MaxGPUVirtualAddressBitsPerResource = 40; /* XXX */
     options->StandardSwizzle64KBSupported = FALSE;
@@ -10263,9 +10427,12 @@ static void vkd3d_init_shader_extensions(struct d3d12_device *device)
         device->vk_info.shader_extensions[device->vk_info.shader_extension_count++] =
                 VKD3D_SHADER_TARGET_EXTENSION_SCALAR_BLOCK_LAYOUT;
 
-        if (device->device_info.properties2.properties.vendorID == VKD3D_VENDOR_ID_AMD)
+        if (device->device_info.properties2.properties.vendorID == VKD3D_VENDOR_ID_AMD ||
+                (d3d12_device_uses_borealis_queue_policy(device) &&
+                 device->device_info.robustness2_properties.robustStorageBufferAccessSizeAlignment <= 4))
         {
-            /* Raw load-store instructions on AMD are bounds checked correctly per component.
+            /* Raw load-store instructions on AMD are bounds checked correctly per component,
+             * and Borealis enforces byte-exact per-component SSBO robustness (alignment <= 4).
              * In other cases, we must be careful when emitting byte address buffers and block
              * any attempt to vectorize vec3.
              * We can still vectorize vec3 structured buffers however as long as SCALAR_BLOCK_LAYOUT
@@ -10661,6 +10828,31 @@ static void d3d12_device_replace_vtable(struct d3d12_device *device)
         {
             /* Matches Intel Arc on ANV. */
             device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_descriptor_buffer_64_64_32;
+        }
+        else if (device->device_info.mutable_descriptor_features.mutableDescriptorType &&
+                (device->bindless_state.flags & VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED) &&
+                !(device->bindless_state.flags & (VKD3D_BINDLESS_MUTABLE_TYPE_RAW_SSBO |
+                        VKD3D_SSBO_OFFSET_BUFFER | VKD3D_TYPED_OFFSET_BUFFER)) &&
+                device->bindless_state.legacy.set_info[VKD3D_BINDLESS_STATE_INFO_INDEX_MUTABLE_SPLIT_TYPED].host_mapping_descriptor_size == 128)
+        {
+            uint32_t raw_stride =
+                    device->bindless_state.legacy.set_info[VKD3D_BINDLESS_STATE_INFO_INDEX_MUTABLE_SPLIT_RAW].host_mapping_descriptor_size;
+
+            /* Matches Borealis (128-byte typed, 16- or 32-byte raw, 128- or 64-byte sampler). */
+            if (raw_stride == 32)
+            {
+                if (device->bindless_state.sampler_size == 128)
+                    device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_descriptor_buffer_128_32_128;
+                else if (device->bindless_state.sampler_size == 64)
+                    device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_descriptor_buffer_128_32_64;
+            }
+            else if (raw_stride == 16)
+            {
+                if (device->bindless_state.sampler_size == 128)
+                    device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_descriptor_buffer_128_16_128;
+                else if (device->bindless_state.sampler_size == 64)
+                    device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_descriptor_buffer_128_16_64;
+            }
         }
     }
 }

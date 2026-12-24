@@ -585,7 +585,8 @@ out:
 }
 
 HRESULT vkd3d_create_pipeline_cache_from_d3d12_desc(struct d3d12_device *device,
-        const struct d3d12_cached_pipeline_state *state, VkPipelineCache *cache)
+        const struct d3d12_cached_pipeline_state *state, VkPipelineCache *cache,
+        bool *has_pipeline_cache_data)
 {
     const struct vkd3d_pipeline_blob *blob = state->blob.pCachedBlob;
     const struct vkd3d_pipeline_blob_chunk_link *link;
@@ -595,6 +596,9 @@ HRESULT vkd3d_create_pipeline_cache_from_d3d12_desc(struct d3d12_device *device,
     const void *data;
     size_t size;
     VkResult vr;
+
+    if (has_pipeline_cache_data)
+        *has_pipeline_cache_data = false;
 
     pipeline_library_flags = d3d12_cached_pipeline_state_to_flags(state);
 
@@ -644,6 +648,8 @@ HRESULT vkd3d_create_pipeline_cache_from_d3d12_desc(struct d3d12_device *device,
     }
 
     vr = vkd3d_create_pipeline_cache(device, size, data, cache);
+    if (vr == VK_SUCCESS && has_pipeline_cache_data && size > sizeof(VkPipelineCacheHeaderVersionOne))
+        *has_pipeline_cache_data = true;
     return hresult_from_vk_result(vr);
 }
 
