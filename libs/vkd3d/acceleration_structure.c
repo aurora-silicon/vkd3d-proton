@@ -23,6 +23,7 @@
 #define RT_TRACE TRACE
 
 static VkBuildAccelerationStructureFlagsKHR d3d12_build_flags_to_vk(
+        const struct d3d12_device *device,
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags)
 {
     VkBuildAccelerationStructureFlagsKHR vk_flags = 0;
@@ -44,7 +45,8 @@ static VkBuildAccelerationStructureFlagsKHR d3d12_build_flags_to_vk(
     }
     if (flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DISABLE_OMMS)
         vk_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DISABLE_OPACITY_MICROMAPS_BIT_KHR;
-    if (flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DATA_ACCESS_SM_6_10_PREVIEW)
+    if ((flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DATA_ACCESS_SM_6_10_PREVIEW) &&
+            device->device_info.ray_tracing_position_fetch_features.rayTracingPositionFetch)
         vk_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
 
     return vk_flags;
@@ -283,7 +285,7 @@ bool vkd3d_acceleration_structure_convert_inputs(struct d3d12_device *device,
         RT_TRACE("Bottom level build.\n");
     }
 
-    build_info->flags = d3d12_build_flags_to_vk(desc->Flags);
+    build_info->flags = d3d12_build_flags_to_vk(device, desc->Flags);
 
     if (desc->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
     {
