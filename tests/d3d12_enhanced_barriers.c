@@ -1882,3 +1882,308 @@ void test_enhanced_barrier_self_copy(void)
     ID3D12Heap_Release(heap);
     destroy_test_context(&context);
 }
+
+void test_enhanced_barrier_compute_burst(void)
+{
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 features12;
+    D3D12_ROOT_SIGNATURE_DESC root_signature_desc;
+    ID3D12PipelineState *compute_pipeline_state;
+    D3D12_COMMAND_QUEUE_DESC compute_queue_desc;
+    D3D12_ROOT_PARAMETER root_parameters[2];
+    ID3D12CommandAllocator *compute_allocator;
+    ID3D12GraphicsCommandList *compute_list;
+    ID3D12GraphicsCommandList7 *compute_list7;
+    ID3D12GraphicsCommandList7 *list7;
+    ID3D12CommandQueue *compute_queue;
+    D3D12_GLOBAL_BARRIER global_barrier;
+    D3D12_BUFFER_BARRIER buffer_barrier;
+    D3D12_BARRIER_GROUP group;
+    struct test_context_desc desc;
+    struct resource_readback rb;
+    struct test_context context;
+    ID3D12Resource *buffer, *upload;
+    uint32_t expected, value, zero = 0;
+    unsigned int i;
+    HRESULT hr;
+
+    static const DWORD cs_code[] =
+    {
+        0x43425844, 0x7909aab0, 0xf8576455, 0x58f9dd61, 0x3e7e64f0, 0x00000001, 0x000000e0, 0x00000003,
+        0x0000002c, 0x0000003c, 0x0000004c, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x00000008, 0x00000000, 0x00000008, 0x58454853, 0x0000008c, 0x00050050, 0x00000023, 0x0100086a,
+        0x04000059, 0x00208e46, 0x00000000, 0x00000001, 0x0300009d, 0x0011e000, 0x00000001, 0x02000068,
+        0x00000001, 0x0400009b, 0x00000040, 0x00000001, 0x00000001, 0x0800001e, 0x00100012, 0x00000000,
+        0x0020800a, 0x00000000, 0x00000000, 0x00004001, 0x0000000a, 0x0a0000ac, 0x0011e000, 0x00000001,
+        0x00004001, 0x00000000, 0x0020800a, 0x00000000, 0x00000000, 0x0010000a, 0x00000000, 0x0100003e,
+    };
+    static const DWORD ps_code[] =
+    {
+        0x43425844, 0x82fbce04, 0xa014204c, 0xc4d46d91, 0x1081c7a7, 0x00000001, 0x00000120, 0x00000003,
+        0x0000002c, 0x0000003c, 0x00000070, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x0000002c, 0x00000001, 0x00000008, 0x00000020, 0x00000000, 0x00000000, 0x00000003, 0x00000000,
+        0x0000000f, 0x545f5653, 0x65677261, 0xabab0074, 0x58454853, 0x000000a8, 0x00000050, 0x0000002a,
+        0x0100086a, 0x04000059, 0x00208e46, 0x00000000, 0x00000001, 0x0300009d, 0x0011e000, 0x00000001,
+        0x03000065, 0x001020f2, 0x00000000, 0x02000068, 0x00000001, 0x0800001e, 0x00100012, 0x00000000,
+        0x0020800a, 0x00000000, 0x00000000, 0x00004001, 0x00000002, 0x0a0000ac, 0x0011e000, 0x00000001,
+        0x00004001, 0x00000000, 0x0020800a, 0x00000000, 0x00000000, 0x0010000a, 0x00000000, 0x08000036,
+        0x001020f2, 0x00000000, 0x00004002, 0x00000000, 0x3f800000, 0x00000000, 0x3f800000, 0x0100003e,
+    };
+    static const D3D12_SHADER_BYTECODE ps = { ps_code, sizeof(ps_code) };
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_root_signature = true;
+    desc.no_pipeline = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    if (FAILED(ID3D12Device_CheckFeatureSupport(context.device, D3D12_FEATURE_D3D12_OPTIONS12,
+            &features12, sizeof(features12))) || !features12.EnhancedBarriersSupported)
+    {
+        skip("Enhanced barriers not supported.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    hr = ID3D12GraphicsCommandList_QueryInterface(context.list, &IID_ID3D12GraphicsCommandList7, (void **)&list7);
+    ok(SUCCEEDED(hr), "Failed to query ID3D12GraphicsCommandList7, hr %#x.\n", (int)hr);
+
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    root_parameters[0].Descriptor.ShaderRegister = 1;
+    root_parameters[0].Descriptor.RegisterSpace = 0;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[1].Constants.ShaderRegister = 0;
+    root_parameters[1].Constants.RegisterSpace = 0;
+    root_parameters[1].Constants.Num32BitValues = 1;
+    root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_signature_desc.NumParameters = ARRAY_SIZE(root_parameters);
+    root_signature_desc.pParameters = root_parameters;
+    root_signature_desc.NumStaticSamplers = 0;
+    root_signature_desc.pStaticSamplers = NULL;
+    root_signature_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    hr = create_root_signature(context.device, &root_signature_desc, &context.root_signature);
+    ok(hr == S_OK, "Failed to create root signature, hr %#x.\n", (int)hr);
+
+    compute_pipeline_state = create_compute_pipeline_state(context.device, context.root_signature,
+            shader_bytecode(cs_code, sizeof(cs_code)));
+    context.pipeline_state = create_pipeline_state(context.device,
+            context.root_signature, context.render_target_desc.Format, NULL, &ps, NULL);
+
+    buffer = create_default_buffer(context.device, 256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    upload = create_upload_buffer(context.device, sizeof(zero), &zero);
+
+    /* Part 1: Enhanced GLOBAL ALL_SHADING UAV compute burst -> graphics draw. */
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.list, buffer, 0, upload, 0, sizeof(zero));
+    memset(&global_barrier, 0, sizeof(global_barrier));
+    global_barrier.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+    global_barrier.SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING;
+    global_barrier.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+    global_barrier.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    group.Type = D3D12_BARRIER_TYPE_GLOBAL;
+    group.NumBarriers = 1;
+    group.pGlobalBarriers = &global_barrier;
+    ID3D12GraphicsCommandList7_Barrier(list7, 1, &group);
+
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, compute_pipeline_state);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(buffer));
+
+    global_barrier.SyncBefore = D3D12_BARRIER_SYNC_ALL_SHADING;
+    global_barrier.SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING;
+    global_barrier.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    global_barrier.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+
+    expected = 0;
+    for (i = 0; i < 16; i++)
+    {
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(context.list, 1, expected, 0);
+        ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+        ID3D12GraphicsCommandList7_Barrier(list7, 1, &group);
+        expected += 10;
+    }
+
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, context.pipeline_state);
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(buffer));
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(context.list, 1, expected, 0);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+    expected += 2;
+
+    global_barrier.SyncBefore = D3D12_BARRIER_SYNC_ALL_SHADING;
+    global_barrier.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+    global_barrier.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    global_barrier.AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    ID3D12GraphicsCommandList7_Barrier(list7, 1, &group);
+
+    get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, context.queue, context.list);
+    value = get_readback_uint(&rb, 0, 0, 0);
+    ok(value == expected, "Part 1: got UAV value %u, expected %u.\n", value, expected);
+    release_resource_readback(&rb);
+
+    /* Part 2: Enhanced BUFFER COMPUTE -> ALL_SHADING burst -> COPY_SOURCE. */
+    reset_command_list(context.list, context.allocator);
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.list, buffer, 0, upload, 0, sizeof(zero));
+    memset(&buffer_barrier, 0, sizeof(buffer_barrier));
+    buffer_barrier.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+    buffer_barrier.SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    buffer_barrier.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+    buffer_barrier.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    buffer_barrier.pResource = buffer;
+    buffer_barrier.Offset = 0;
+    buffer_barrier.Size = UINT64_MAX;
+    group.Type = D3D12_BARRIER_TYPE_BUFFER;
+    group.NumBarriers = 1;
+    group.pBufferBarriers = &buffer_barrier;
+    ID3D12GraphicsCommandList7_Barrier(list7, 1, &group);
+
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, compute_pipeline_state);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(buffer));
+
+    buffer_barrier.SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    buffer_barrier.SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING;
+    buffer_barrier.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    buffer_barrier.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+
+    expected = 0;
+    for (i = 0; i < 8; i++)
+    {
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(context.list, 1, expected, 0);
+        ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+        ID3D12GraphicsCommandList7_Barrier(list7, 1, &group);
+        expected += 10;
+    }
+
+    buffer_barrier.SyncBefore = D3D12_BARRIER_SYNC_ALL_SHADING;
+    buffer_barrier.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+    buffer_barrier.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    buffer_barrier.AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    ID3D12GraphicsCommandList7_Barrier(list7, 1, &group);
+
+    get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, context.queue, context.list);
+    value = get_readback_uint(&rb, 0, 0, 0);
+    ok(value == expected, "Part 2: got UAV value %u, expected %u.\n", value, expected);
+    release_resource_readback(&rb);
+
+    /* Part 3: Async compute queue with ALL_SHADING Enhanced Barriers (must not emit graphics stages). */
+    memset(&compute_queue_desc, 0, sizeof(compute_queue_desc));
+    compute_queue_desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    hr = ID3D12Device_CreateCommandQueue(context.device, &compute_queue_desc,
+            &IID_ID3D12CommandQueue, (void **)&compute_queue);
+    ok(SUCCEEDED(hr), "Failed to create compute queue, hr %#x.\n", (int)hr);
+
+    hr = ID3D12Device_CreateCommandAllocator(context.device, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            &IID_ID3D12CommandAllocator, (void **)&compute_allocator);
+    ok(SUCCEEDED(hr), "Failed to create compute allocator, hr %#x.\n", (int)hr);
+
+    hr = ID3D12Device_CreateCommandList(context.device, 0, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            compute_allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&compute_list);
+    ok(SUCCEEDED(hr), "Failed to create compute list, hr %#x.\n", (int)hr);
+
+    hr = ID3D12GraphicsCommandList_QueryInterface(compute_list, &IID_ID3D12GraphicsCommandList7,
+            (void **)&compute_list7);
+    ok(SUCCEEDED(hr), "Failed to query compute list7, hr %#x.\n", (int)hr);
+
+    ID3D12GraphicsCommandList_CopyBufferRegion(compute_list, buffer, 0, upload, 0, sizeof(zero));
+    global_barrier.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+    global_barrier.SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING;
+    global_barrier.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+    global_barrier.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    group.Type = D3D12_BARRIER_TYPE_GLOBAL;
+    group.NumBarriers = 1;
+    group.pGlobalBarriers = &global_barrier;
+    ID3D12GraphicsCommandList7_Barrier(compute_list7, 1, &group);
+
+    ID3D12GraphicsCommandList_SetComputeRootSignature(compute_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(compute_list, compute_pipeline_state);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(compute_list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(buffer));
+
+    global_barrier.SyncBefore = D3D12_BARRIER_SYNC_ALL_SHADING;
+    global_barrier.SyncAfter = D3D12_BARRIER_SYNC_ALL_SHADING;
+    global_barrier.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    global_barrier.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+
+    expected = 0;
+    for (i = 0; i < 8; i++)
+    {
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(compute_list, 1, expected, 0);
+        ID3D12GraphicsCommandList_Dispatch(compute_list, 1, 1, 1);
+        ID3D12GraphicsCommandList7_Barrier(compute_list7, 1, &group);
+        expected += 10;
+    }
+
+    global_barrier.SyncBefore = D3D12_BARRIER_SYNC_ALL_SHADING;
+    global_barrier.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+    global_barrier.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    global_barrier.AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    ID3D12GraphicsCommandList7_Barrier(compute_list7, 1, &group);
+
+    get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, compute_queue, compute_list);
+    value = get_readback_uint(&rb, 0, 0, 0);
+    ok(value == expected, "Part 3: got UAV value %u, expected %u.\n", value, expected);
+    release_resource_readback(&rb);
+
+    /* Part 4: Legacy TRANSITION compute-burst UAV <-> SRV -> graphics draw. */
+    reset_command_list(context.list, context.allocator);
+    transition_resource_state(context.list, buffer,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.list, buffer, 0, upload, 0, sizeof(zero));
+    transition_resource_state(context.list, buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    uav_barrier(context.list, NULL);
+
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, compute_pipeline_state);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(buffer));
+
+    expected = 0;
+    for (i = 0; i < 8; i++)
+    {
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(context.list, 1, expected, 0);
+        ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+        transition_resource_state(context.list, buffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        transition_resource_state(context.list, buffer,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        expected += 10;
+    }
+
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, context.pipeline_state);
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(buffer));
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(context.list, 1, expected, 0);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+    expected += 2;
+
+    transition_resource_state(context.list, buffer,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, context.queue, context.list);
+    value = get_readback_uint(&rb, 0, 0, 0);
+    ok(value == expected, "Part 4: got UAV value %u, expected %u.\n", value, expected);
+    release_resource_readback(&rb);
+
+    ID3D12GraphicsCommandList7_Release(compute_list7);
+    ID3D12GraphicsCommandList_Release(compute_list);
+    ID3D12CommandAllocator_Release(compute_allocator);
+    ID3D12CommandQueue_Release(compute_queue);
+    ID3D12Resource_Release(upload);
+    ID3D12Resource_Release(buffer);
+    ID3D12PipelineState_Release(compute_pipeline_state);
+    ID3D12GraphicsCommandList7_Release(list7);
+    destroy_test_context(&context);
+}

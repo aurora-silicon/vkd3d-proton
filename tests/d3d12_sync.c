@@ -2476,3 +2476,375 @@ void test_fence_signal_ordering_raced_signal_shared(void)
 {
     test_fence_signal_order_raced_signal_inner(true);
 }
+
+void test_uav_barrier_compute_burst_to_graphics(void)
+{
+    D3D12_RENDER_PASS_RENDER_TARGET_DESC rtv_pass_desc;
+    D3D12_ROOT_SIGNATURE_DESC root_signature_desc;
+    ID3D12GraphicsCommandList4 *list4_a, *list4_b;
+    ID3D12PipelineState *compute_pipeline_state;
+    D3D12_ROOT_PARAMETER root_parameters[2];
+    ID3D12CommandAllocator *allocator_b;
+    ID3D12GraphicsCommandList *list_b;
+    ID3D12CommandList *lists[2];
+    struct test_context_desc desc;
+    struct resource_readback rb;
+    struct test_context context;
+    ID3D12Resource *buffer, *upload;
+    uint32_t expected, value, zero = 0;
+    unsigned int i;
+    HRESULT hr;
+
+    static const DWORD cs_code[] =
+    {
+        0x43425844, 0x7909aab0, 0xf8576455, 0x58f9dd61, 0x3e7e64f0, 0x00000001, 0x000000e0, 0x00000003,
+        0x0000002c, 0x0000003c, 0x0000004c, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x00000008, 0x00000000, 0x00000008, 0x58454853, 0x0000008c, 0x00050050, 0x00000023, 0x0100086a,
+        0x04000059, 0x00208e46, 0x00000000, 0x00000001, 0x0300009d, 0x0011e000, 0x00000001, 0x02000068,
+        0x00000001, 0x0400009b, 0x00000040, 0x00000001, 0x00000001, 0x0800001e, 0x00100012, 0x00000000,
+        0x0020800a, 0x00000000, 0x00000000, 0x00004001, 0x0000000a, 0x0a0000ac, 0x0011e000, 0x00000001,
+        0x00004001, 0x00000000, 0x0020800a, 0x00000000, 0x00000000, 0x0010000a, 0x00000000, 0x0100003e,
+    };
+    static const DWORD ps_code[] =
+    {
+        0x43425844, 0x82fbce04, 0xa014204c, 0xc4d46d91, 0x1081c7a7, 0x00000001, 0x00000120, 0x00000003,
+        0x0000002c, 0x0000003c, 0x00000070, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x0000002c, 0x00000001, 0x00000008, 0x00000020, 0x00000000, 0x00000000, 0x00000003, 0x00000000,
+        0x0000000f, 0x545f5653, 0x65677261, 0xabab0074, 0x58454853, 0x000000a8, 0x00000050, 0x0000002a,
+        0x0100086a, 0x04000059, 0x00208e46, 0x00000000, 0x00000001, 0x0300009d, 0x0011e000, 0x00000001,
+        0x03000065, 0x001020f2, 0x00000000, 0x02000068, 0x00000001, 0x0800001e, 0x00100012, 0x00000000,
+        0x0020800a, 0x00000000, 0x00000000, 0x00004001, 0x00000002, 0x0a0000ac, 0x0011e000, 0x00000001,
+        0x00004001, 0x00000000, 0x0020800a, 0x00000000, 0x00000000, 0x0010000a, 0x00000000, 0x08000036,
+        0x001020f2, 0x00000000, 0x00004002, 0x00000000, 0x3f800000, 0x00000000, 0x3f800000, 0x0100003e,
+    };
+    static const D3D12_SHADER_BYTECODE ps = { ps_code, sizeof(ps_code) };
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_root_signature = true;
+    desc.no_pipeline = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    root_parameters[0].Descriptor.ShaderRegister = 1;
+    root_parameters[0].Descriptor.RegisterSpace = 0;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[1].Constants.ShaderRegister = 0;
+    root_parameters[1].Constants.RegisterSpace = 0;
+    root_parameters[1].Constants.Num32BitValues = 1;
+    root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_signature_desc.NumParameters = ARRAY_SIZE(root_parameters);
+    root_signature_desc.pParameters = root_parameters;
+    root_signature_desc.NumStaticSamplers = 0;
+    root_signature_desc.pStaticSamplers = NULL;
+    root_signature_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    hr = create_root_signature(context.device, &root_signature_desc, &context.root_signature);
+    ok(hr == S_OK, "Failed to create root signature, hr %#x.\n", (int)hr);
+
+    compute_pipeline_state = create_compute_pipeline_state(context.device, context.root_signature,
+            shader_bytecode(cs_code, sizeof(cs_code)));
+    context.pipeline_state = create_pipeline_state(context.device,
+            context.root_signature, context.render_target_desc.Format, NULL, &ps, NULL);
+
+    buffer = create_default_buffer(context.device, 256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    upload = create_upload_buffer(context.device, sizeof(zero), &zero);
+
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.list, buffer, 0, upload, 0, sizeof(zero));
+    transition_resource_state(context.list, buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    /* Part 1: Pure compute burst of 16 dispatches separated by legacy UAV barriers,
+     * followed immediately by a graphics draw reading/updating the UAV. */
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, compute_pipeline_state);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(buffer));
+
+    expected = 0;
+    for (i = 0; i < 16; i++)
+    {
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(context.list, 1, expected, 0);
+        ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+        uav_barrier(context.list, NULL);
+        expected += 10;
+    }
+
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, context.pipeline_state);
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(buffer));
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(context.list, 1, expected, 0);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+    expected += 2;
+
+    transition_resource_state(context.list, buffer,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, context.queue, context.list);
+    value = get_readback_uint(&rb, 0, 0, 0);
+    ok(value == expected, "Part 1: got UAV value %u, expected %u.\n", value, expected);
+    release_resource_readback(&rb);
+
+    /* Part 2: Compute UAV burst followed by a SUSPENDING render pass on list A and
+     * a RESUMING render pass on list B that reads/updates the UAV. */
+    hr = ID3D12GraphicsCommandList_QueryInterface(context.list, &IID_ID3D12GraphicsCommandList4, (void **)&list4_a);
+    if (SUCCEEDED(hr))
+    {
+        reset_command_list(context.list, context.allocator);
+        hr = ID3D12Device_CreateCommandAllocator(context.device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12CommandAllocator, (void **)&allocator_b);
+        ok(hr == S_OK, "Failed to create second allocator, hr %#x.\n", (int)hr);
+        hr = ID3D12Device_CreateCommandList(context.device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                allocator_b, NULL, &IID_ID3D12GraphicsCommandList, (void **)&list_b);
+        ok(hr == S_OK, "Failed to create second command list, hr %#x.\n", (int)hr);
+        hr = ID3D12GraphicsCommandList_QueryInterface(list_b, &IID_ID3D12GraphicsCommandList4, (void **)&list4_b);
+        ok(hr == S_OK, "Failed to query gcl4 on list B, hr %#x.\n", (int)hr);
+
+        transition_resource_state(context.list, buffer,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, context.root_signature);
+        ID3D12GraphicsCommandList_SetPipelineState(context.list, compute_pipeline_state);
+        ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 0,
+                ID3D12Resource_GetGPUVirtualAddress(buffer));
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(context.list, 1, expected, 0);
+        ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+        uav_barrier(context.list, NULL);
+        expected += 10;
+
+        memset(&rtv_pass_desc, 0, sizeof(rtv_pass_desc));
+        rtv_pass_desc.cpuDescriptor = context.rtv;
+        rtv_pass_desc.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+        rtv_pass_desc.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+        ID3D12GraphicsCommandList4_BeginRenderPass(list4_a, 1, &rtv_pass_desc, NULL,
+                D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS);
+        ID3D12GraphicsCommandList4_EndRenderPass(list4_a);
+        hr = ID3D12GraphicsCommandList_Close(context.list);
+        ok(hr == S_OK, "Failed to close list A, hr %#x.\n", (int)hr);
+
+        ID3D12GraphicsCommandList4_BeginRenderPass(list4_b, 1, &rtv_pass_desc, NULL,
+                D3D12_RENDER_PASS_FLAG_RESUMING_PASS);
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(list_b, context.root_signature);
+        ID3D12GraphicsCommandList_SetPipelineState(list_b, context.pipeline_state);
+        ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(list_b, 0,
+                ID3D12Resource_GetGPUVirtualAddress(buffer));
+        ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(list_b, 1, expected, 0);
+        ID3D12GraphicsCommandList_IASetPrimitiveTopology(list_b, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D12GraphicsCommandList_RSSetViewports(list_b, 1, &context.viewport);
+        ID3D12GraphicsCommandList_RSSetScissorRects(list_b, 1, &context.scissor_rect);
+        ID3D12GraphicsCommandList_DrawInstanced(list_b, 3, 1, 0, 0);
+        ID3D12GraphicsCommandList4_EndRenderPass(list4_b);
+        expected += 2;
+        transition_resource_state(list_b, buffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        hr = ID3D12GraphicsCommandList_Close(list_b);
+        ok(hr == S_OK, "Failed to close list B, hr %#x.\n", (int)hr);
+
+        lists[0] = (ID3D12CommandList *)context.list;
+        lists[1] = (ID3D12CommandList *)list_b;
+        ID3D12CommandQueue_ExecuteCommandLists(context.queue, ARRAY_SIZE(lists), lists);
+        wait_queue_idle(context.device, context.queue);
+
+        reset_command_list(context.list, context.allocator);
+        get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, context.queue, context.list);
+        value = get_readback_uint(&rb, 0, 0, 0);
+        ok(value == expected, "Part 2 (suspend/resume): got UAV value %u, expected %u.\n", value, expected);
+        release_resource_readback(&rb);
+
+        ID3D12GraphicsCommandList4_Release(list4_b);
+        ID3D12GraphicsCommandList_Release(list_b);
+        ID3D12CommandAllocator_Release(allocator_b);
+        ID3D12GraphicsCommandList4_Release(list4_a);
+    }
+
+    ID3D12Resource_Release(upload);
+    ID3D12Resource_Release(buffer);
+    ID3D12PipelineState_Release(compute_pipeline_state);
+    destroy_test_context(&context);
+}
+
+void test_uav_barrier_rtas_after_texture_uav(void)
+{
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild_info;
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs;
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build_desc;
+    D3D12_RAYTRACING_GEOMETRY_DESC geom_desc;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5;
+    ID3D12Resource *vbo, *rtas, *scratch[2], *uav_tex;
+    ID3D12GraphicsCommandList4 *list4;
+    struct test_context_desc desc;
+    struct test_context context;
+    ID3D12Device5 *device5;
+    uint64_t scratch_size;
+    HRESULT hr;
+
+    static const float triangle_verts[9] =
+    {
+        0.0f, 0.5f, 0.0f,
+        0.5f, -0.5f, 0.0f,
+        -0.5f, -0.5f, 0.0f,
+    };
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_root_signature = true;
+    desc.no_pipeline = true;
+    desc.no_render_target = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    memset(&options5, 0, sizeof(options5));
+    hr = ID3D12Device_CheckFeatureSupport(context.device, D3D12_FEATURE_D3D12_OPTIONS5,
+            &options5, sizeof(options5));
+    if (FAILED(hr) || options5.RaytracingTier < D3D12_RAYTRACING_TIER_1_0)
+    {
+        skip("Raytracing Tier 1.0 not supported.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    hr = ID3D12Device_QueryInterface(context.device, &IID_ID3D12Device5, (void **)&device5);
+    ok(hr == S_OK, "Failed to query ID3D12Device5, hr %#x.\n", (int)hr);
+    hr = ID3D12GraphicsCommandList_QueryInterface(context.list, &IID_ID3D12GraphicsCommandList4, (void **)&list4);
+    ok(hr == S_OK, "Failed to query ID3D12GraphicsCommandList4, hr %#x.\n", (int)hr);
+
+    vbo = create_upload_buffer(context.device, sizeof(triangle_verts), triangle_verts);
+    uav_tex = create_default_texture2d(context.device, 4, 4, 1, 1, DXGI_FORMAT_R32_UINT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    memset(&geom_desc, 0, sizeof(geom_desc));
+    geom_desc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    geom_desc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geom_desc.Triangles.VertexBuffer.StartAddress = ID3D12Resource_GetGPUVirtualAddress(vbo);
+    geom_desc.Triangles.VertexBuffer.StrideInBytes = 3 * sizeof(float);
+    geom_desc.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+    geom_desc.Triangles.VertexCount = 3;
+
+    memset(&inputs, 0, sizeof(inputs));
+    inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    inputs.NumDescs = 1;
+    inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    inputs.pGeometryDescs = &geom_desc;
+
+    memset(&prebuild_info, 0, sizeof(prebuild_info));
+    ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(device5, &inputs, &prebuild_info);
+    ok(prebuild_info.ResultDataMaxSizeInBytes > 0, "Expected non-zero RTAS size.\n");
+
+    scratch_size = prebuild_info.ScratchDataSizeInBytes;
+    if (prebuild_info.UpdateScratchDataSizeInBytes > scratch_size)
+        scratch_size = prebuild_info.UpdateScratchDataSizeInBytes;
+    if (scratch_size < 256)
+        scratch_size = 256;
+
+    scratch[0] = create_default_buffer(context.device, scratch_size,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    scratch[1] = create_default_buffer(context.device, scratch_size,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    rtas = create_default_buffer(context.device, prebuild_info.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+
+    /* Case 1: Initial BLAS build -> AS UAV barrier -> in-place BLAS update. */
+    memset(&build_desc, 0, sizeof(build_desc));
+    build_desc.DestAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(rtas);
+    build_desc.Inputs = inputs;
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[0]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, rtas);
+
+    build_desc.SourceAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(rtas);
+    build_desc.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[1]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, rtas);
+
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list (case 1), hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+
+    /* Case 2: Queued BLAS update -> texture UAV barrier (does not flush RTAS batch) ->
+     * AS UAV barrier (flushes RTAS batch and must emit AS_BUILD barrier) -> BLAS update. */
+    reset_command_list(context.list, context.allocator);
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[0]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, uav_tex);
+    uav_barrier(context.list, rtas);
+
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[1]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, rtas);
+
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list (case 2), hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+
+    /* Case 3: Queued BLAS update -> texture UAV barrier (does not flush RTAS batch) ->
+     * NULL UAV barrier (flushes RTAS batch and must emit AS_BUILD barrier) -> BLAS update. */
+    reset_command_list(context.list, context.allocator);
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[0]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, uav_tex);
+    uav_barrier(context.list, NULL);
+
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[1]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, rtas);
+
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list (case 3), hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+
+    /* Case 4: BLAS update -> plain-buffer scratch UAV barrier -> RTAS UAV barrier -> BLAS update.
+     * Plain-buffer UAV barriers decouple RTAS read access from shaders, so the follow-up RTAS
+     * UAV barrier must still emit AS_BUILD -> RTAS visibility. */
+    reset_command_list(context.list, context.allocator);
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[0]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, scratch[0]);
+    uav_barrier(context.list, rtas);
+
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[0]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, scratch[0]);
+    uav_barrier(context.list, NULL);
+
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[1]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, rtas);
+
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list (case 4), hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+
+    /* Case 5: Texture UAV barrier followed by plain-buffer UAV barrier before BLAS update.
+     * The texture UAV barrier omits AS_BUILD destination sync, so the follow-up buffer UAV
+     * barrier must still synchronize prior shader work with AS_BUILD. */
+    reset_command_list(context.list, context.allocator);
+    uav_barrier(context.list, uav_tex);
+    uav_barrier(context.list, scratch[0]);
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[0]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, rtas);
+
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list (case 5), hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+
+    ID3D12Resource_Release(scratch[1]);
+    ID3D12Resource_Release(scratch[0]);
+    ID3D12Resource_Release(rtas);
+    ID3D12Resource_Release(uav_tex);
+    ID3D12Resource_Release(vbo);
+    ID3D12GraphicsCommandList4_Release(list4);
+    ID3D12Device5_Release(device5);
+    destroy_test_context(&context);
+}
