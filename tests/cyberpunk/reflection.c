@@ -46,8 +46,14 @@ struct d3d12_resource
     struct heap
     {
         struct allocation allocation;
+        uint32_t global_buffer_ready;
     } *heap;
 };
+#define vkd3d_memory_order_acquire __ATOMIC_ACQUIRE
+static uint32_t vkd3d_atomic_uint32_load_explicit(uint32_t *target, int order)
+{
+    return __atomic_load_n(target, order);
+}
 #define d3d12_resource_is_buffer(x) ((x)->buffer)
 struct view
 {
@@ -186,6 +192,91 @@ static void check_original_order(struct d3d12_command_list *list)
     }
 }
 
+static void test_placed_texture_va(void)
+{
+    struct heap lazy = {0};
+    struct heap mixed = {0};
+    struct heap suballoc = {0};
+    struct d3d12_resource tex = {0};
+    struct d3d12_resource buf = {0};
+
+    /* Regular placed texture: mem.resource.va is 0 after lazy global-buffer slicing. */
+    tex.mem.device_allocation.vk_memory = 1;
+    tex.mem.resource.size = 0x1000;
+    tex.mem.offset = 0x2000;
+    tex.mem.resource.va = 0;
+
+    /* Committed texture cannot alias D3D buffer views. */
+    assert(cp_reflection_buffer(&tex, 0x2000, 64));
+
+    /* Placed texture on DENY_BUFFERS heap cannot alias buffer views even if unready. */
+    tex.heap = &lazy;
+    tex.heap_flags = D3D12_HEAP_FLAG_DENY_BUFFERS;
+    assert(cp_reflection_buffer(&tex, 0x2000, 64));
+    tex.heap_flags = 0;
+
+    /* Lazy mixed heap without a materialized global buffer must fail closed. */
+    assert(!cp_reflection_buffer(&tex, 0x900000, 64));
+    lazy.allocation.resource.va = 0x100000;
+    assert(!cp_reflection_buffer(&tex, 0x900000, 64));
+
+    /* Materialized mixed heap with zero VA must fail closed. */
+    mixed.global_buffer_ready = 1;
+    tex.heap = &mixed;
+    assert(!cp_reflection_buffer(&tex, 0x900000, 64));
+
+    /* Materialized non-suballocated mixed heap: texture VA is [0x102000, 0x103000). */
+    mixed.allocation.resource.va = 0x100000;
+    assert(!cp_reflection_buffer(&tex, 0x102000, 64));
+    assert(!cp_reflection_buffer(&tex, 0x101ff0, 32));
+    assert(!cp_reflection_buffer(&tex, 0x102fff, 1));
+    assert(cp_reflection_buffer(&tex, 0x101f00, 0x100));
+    assert(cp_reflection_buffer(&tex, 0x103000, 64));
+    assert(cp_reflection_buffer(&tex, 0x100, 64));
+
+    /* Padded-BDA realignment shifts mem.offset while heap.allocation.offset stays 0. */
+    tex.mem.offset = 0x21000;
+    assert(!cp_reflection_buffer(&tex, 0x121000, 64));
+    assert(cp_reflection_buffer(&tex, 0x120000, 0x1000));
+
+    /* Suballocated mixed heap: heap.allocation.resource.va already includes
+     * heap.allocation.offset, so relative offset is mem.offset - heap.allocation.offset. */
+    suballoc.global_buffer_ready = 1;
+    suballoc.allocation.offset = 0x40000;
+    suballoc.allocation.resource.va = 0x2040000;
+    tex.heap = &suballoc;
+    tex.mem.offset = 0x42000;
+    assert(!cp_reflection_buffer(&tex, 0x2042000, 64));
+    assert(!cp_reflection_buffer(&tex, 0x2042fff, 1));
+    assert(cp_reflection_buffer(&tex, 0x2041000, 0x1000));
+    assert(cp_reflection_buffer(&tex, 0x2043000, 64));
+    assert(cp_reflection_buffer(&tex, 0x2082000, 64));
+
+    /* Offset underflow and VA addition overflow must fail closed. */
+    tex.mem.offset = 0x3f000;
+    assert(!cp_reflection_buffer(&tex, 0x900000, 64));
+    suballoc.allocation.offset = 0;
+    suballoc.allocation.resource.va = UINT64_MAX - 0x100;
+    tex.mem.offset = 0x200;
+    assert(!cp_reflection_buffer(&tex, 0x900000, 64));
+
+    /* Invalid inputs / zero VA must fail closed. */
+    tex.heap = &mixed;
+    tex.mem.offset = 0x2000;
+    assert(!cp_reflection_buffer(&tex, 0, 64));
+    assert(!cp_reflection_buffer(&tex, 0x900000, 0));
+
+    /* Placed/committed buffer still uses res.va and fails closed when res.va == 0. */
+    buf.buffer = 1;
+    buf.mem.device_allocation.vk_memory = 1;
+    buf.mem.resource.size = 1024;
+    buf.desc.Width = 1024;
+    assert(!cp_reflection_buffer(&buf, 0x900000, 64));
+    buf.res.va = 0x500000;
+    assert(!cp_reflection_buffer(&buf, 0x500200, 64));
+    assert(cp_reflection_buffer(&buf, 0x500400, 64));
+}
+
 int main(void)
 {
     struct d3d12_command_list l = {0};
@@ -199,6 +290,8 @@ int main(void)
     unsigned i, j;
     struct heap mixed = {0};
     mixed.allocation.resource.va = 64;
+    mixed.global_buffer_ready = 1;
+    test_placed_texture_va();
     h->heap = l.cmd.view_versions.heap = &heap;
     l.descriptor_heap.buffers.resource.heap = &heap;
     l.cbv_srv_uav_descriptors_view = m;
@@ -210,7 +303,8 @@ int main(void)
         r[i].mem.device_allocation.vk_memory = 1;
         r[i].mem.resource.size = 1024;
         r[i].mem.offset = i * 1024;
-        r[i].mem.resource.va = 64 + i * 1024;
+        /* Placed textures leave mem.resource.va zeroed. */
+        r[i].mem.resource.va = 0;
         v[i].type = 2;
         v[i].cp_reflection_resource = &r[i];
     }
@@ -264,7 +358,9 @@ int main(void)
     VETO(h->table[3][6] = 512, h->table[3][6] = 480);
     VETO(r[4].flags = 1, r[4].flags = 0);
     r[4].heap = &mixed;
-    VETO(l.cmd.view_versions.src = r[4].mem.resource.va, l.cmd.view_versions.src = 128);
+    VETO(l.cmd.view_versions.src = mixed.allocation.resource.va + r[4].mem.offset, l.cmd.view_versions.src = 128);
+    VETO(mixed.global_buffer_ready = 0, mixed.global_buffer_ready = 1);
+    VETO(mixed.allocation.resource.va = 0, mixed.allocation.resource.va = 64);
 
     /* A valid resource proof still needs four unmodified submit entries. */
     l.cmd.iterations[2].fallback = 1;

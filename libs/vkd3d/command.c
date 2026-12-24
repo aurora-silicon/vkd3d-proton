@@ -8498,13 +8498,26 @@ static bool cp_reflection_separate(const struct d3d12_resource *x, const struct 
 
 static bool cp_reflection_buffer(const struct d3d12_resource *x, uint64_t va, uint64_t bytes)
 {
+    uint64_t base, offset;
     if (!cp_reflection_valid(x) || !va || !bytes)
         return false;
     if (d3d12_resource_is_buffer(x))
         return x->res.va && cp_reflection_range(x->res.va, x->desc.Width, va, bytes);
     if (!x->heap || (x->heap_flags & D3D12_HEAP_FLAG_DENY_BUFFERS))
         return true;
-    return x->heap->allocation.resource.va && cp_reflection_range(x->mem.resource.va, x->mem.resource.size, va, bytes);
+    /* Placed textures do not populate mem.resource.va because explicit heap
+     * global buffers may be created lazily. Synchronize with lazy creation,
+     * derive the texture's VA from the heap's global buffer VA and relative
+     * offset, and fail closed when no global buffer VA is available. */
+    if (!vkd3d_atomic_uint32_load_explicit(&x->heap->global_buffer_ready, vkd3d_memory_order_acquire))
+        return false;
+    base = x->heap->allocation.resource.va;
+    if (!base || x->mem.offset < x->heap->allocation.offset)
+        return false;
+    offset = x->mem.offset - x->heap->allocation.offset;
+    if (offset > UINT64_MAX - base)
+        return false;
+    return cp_reflection_range(base + offset, x->mem.resource.size, va, bytes);
 }
 
 static const struct vkd3d_descriptor_metadata_view *cp_reflection_slot(const struct cp_reflection_record *h, unsigned k,

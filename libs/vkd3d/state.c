@@ -8074,9 +8074,18 @@ static uint32_t d3d12_max_descriptor_count_from_heap_type(struct d3d12_device *d
 {
     uint32_t count = d3d12_device_get_max_descriptor_heap_size(device, heap_type);
 
-    if (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-            vkd3d_descriptor_debug_active_descriptor_qa_checks())
-        count += VKD3D_DESCRIPTOR_DEBUG_NUM_PAD_DESCRIPTORS;
+    if (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    {
+        /* Private view-version slots occupy [VKD3D_MIN_VIEW_DESCRIPTOR_COUNT,
+         * VKD3D_MIN_VIEW_DESCRIPTOR_COUNT + CP_VIEW_COUNT) on tier-2 sized heaps.
+         * Ensure the bindless layout covers them without stacking CP_VIEW_COUNT
+         * on top of a larger device-derived heap cap. */
+        if (d3d12_device_uses_view_versions(device))
+            count = max(count, (uint32_t)(VKD3D_MIN_VIEW_DESCRIPTOR_COUNT + CP_VIEW_COUNT));
+
+        if (vkd3d_descriptor_debug_active_descriptor_qa_checks())
+            count += VKD3D_DESCRIPTOR_DEBUG_NUM_PAD_DESCRIPTORS;
+    }
 
     return count;
 }
@@ -8206,7 +8215,7 @@ static pfn_vkd3d_host_mapping_copy_template_single vkd3d_bindless_find_copy_temp
     return NULL;
 }
 
-static uint32_t vkd3d_get_descriptor_size_for_type(struct d3d12_device *device, VkDescriptorType vk_descriptor_type)
+static uint32_t vkd3d_get_descriptor_size_for_type(const struct d3d12_device *device, VkDescriptorType vk_descriptor_type)
 {
     const VkPhysicalDeviceDescriptorBufferPropertiesEXT *props = &device->device_info.descriptor_buffer_properties;
     switch (vk_descriptor_type)
@@ -8329,9 +8338,6 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
     vk_binding->binding = set_info->binding_index;
     vk_binding->descriptorType = set_info->vk_descriptor_type;
     vk_binding->descriptorCount = d3d12_max_descriptor_count_from_heap_type(device, set_info->heap_type);
-    if (set_info->heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-            d3d12_device_uses_view_versions(device))
-        vk_binding->descriptorCount += CP_VIEW_COUNT;
     vk_binding->stageFlags = VK_SHADER_STAGE_ALL;
     vk_binding->pImmutableSamplers = NULL;
 
@@ -8432,7 +8438,7 @@ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bin
     return hresult_from_vk_result(vr);
 }
 
-uint32_t vkd3d_bindless_get_mutable_descriptor_type_size(struct d3d12_device *device)
+uint32_t vkd3d_bindless_get_mutable_descriptor_type_size(const struct d3d12_device *device)
 {
     VkDescriptorType descriptor_types[VKD3D_MAX_MUTABLE_DESCRIPTOR_TYPES];
     uint32_t descriptor_type_count, i;
