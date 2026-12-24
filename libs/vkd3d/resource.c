@@ -823,7 +823,12 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
      * images anyway, so this is mostly to avoid future regressions.
      * What we really "want" here is a way to say that layouts don't matter, and disabling compression
      * is the pragmatic way to work around this, but there's only so much we can do when faced with bugged apps. */
-    if (!(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)))
+    /* Borealis compresses a storage image only where its storage stores keep the
+     * compression metadata valid over whatever the memory held before, so pure UAV
+     * images can keep the format list there and let the driver decide. */
+    if (!(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) &&
+            !(device->workarounds.borealis_uav_compression &&
+                    (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
         disable_compression = true;
 
     /* Can be a performance tweak, or app workaround.

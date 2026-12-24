@@ -841,6 +841,13 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
          * since only the Honeykrisp ID enables them above. */
         device->workarounds.tiler_renderpass_barriers = true;
         device->workarounds.tiler_suspend_resume = false;
+        /* Borealis only compresses storage images where storage stores keep
+         * the compression metadata valid over arbitrary prior contents, so
+         * pure-UAV images do not need MUTABLE with an empty format list to
+         * suppress compression. VKD3D_CONFIG=disable_uav_compression and
+         * disable_simultaneous_uav_compression still select the uncompressed
+         * path in resource.c. */
+        device->workarounds.borealis_uav_compression = true;
         INFO("Using the Borealis queue policy, render-pass barriers and explicit image layouts.\n");
     }
 
