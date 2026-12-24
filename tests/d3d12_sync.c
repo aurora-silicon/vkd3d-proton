@@ -2801,6 +2801,44 @@ void test_uav_barrier_rtas_after_texture_uav(void)
     exec_command_list(context.queue, context.list);
     wait_queue_idle(context.device, context.queue);
 
+    /* Case 4: BLAS update -> plain-buffer scratch UAV barrier -> RTAS UAV barrier -> BLAS update.
+     * Plain-buffer UAV barriers decouple RTAS read access from shaders, so the follow-up RTAS
+     * UAV barrier must still emit AS_BUILD -> RTAS visibility. */
+    reset_command_list(context.list, context.allocator);
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[0]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, scratch[0]);
+    uav_barrier(context.list, rtas);
+
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[0]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, scratch[0]);
+    uav_barrier(context.list, NULL);
+
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[1]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, rtas);
+
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list (case 4), hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+
+    /* Case 5: Texture UAV barrier followed by plain-buffer UAV barrier before BLAS update.
+     * The texture UAV barrier omits AS_BUILD destination sync, so the follow-up buffer UAV
+     * barrier must still synchronize prior shader work with AS_BUILD. */
+    reset_command_list(context.list, context.allocator);
+    uav_barrier(context.list, uav_tex);
+    uav_barrier(context.list, scratch[0]);
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch[0]);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list4, &build_desc, 0, NULL);
+    uav_barrier(context.list, rtas);
+
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close command list (case 5), hr %#x.\n", (int)hr);
+    exec_command_list(context.queue, context.list);
+    wait_queue_idle(context.device, context.queue);
+
     ID3D12Resource_Release(scratch[1]);
     ID3D12Resource_Release(scratch[0]);
     ID3D12Resource_Release(rtas);
