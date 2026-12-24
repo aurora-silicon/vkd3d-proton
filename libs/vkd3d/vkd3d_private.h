@@ -810,7 +810,8 @@ enum vkd3d_allocation_flag
     VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH  = (1u << 6),
     VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION  = (1u << 7),
     VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS = (1u << 8),
-    VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS = (1u << 9),
+    VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER = (1u << 9),
+    VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS = (1u << 10),
 };
 
 #define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 8)
@@ -917,6 +918,22 @@ static inline void vkd3d_memory_allocation_slice(struct vkd3d_memory_allocation 
 
     if (dst->cpu_address)
         dst->cpu_address = void_ptr_offset(dst->cpu_address, offset);
+}
+
+static inline void vkd3d_memory_allocation_slice_without_buffer(struct vkd3d_memory_allocation *dst,
+        const struct vkd3d_memory_allocation *src, VkDeviceSize offset, VkDeviceSize size)
+{
+    offset += src->realignment_offset;
+    memset(dst, 0, sizeof(*dst));
+    dst->resource.cookie = src->resource.cookie;
+    dst->resource.size = size;
+    dst->device_allocation = src->device_allocation;
+    dst->offset = src->offset + offset;
+    dst->cpu_address = src->cpu_address ? void_ptr_offset(src->cpu_address, offset) : NULL;
+    dst->heap_type = src->heap_type;
+    dst->explicit_global_buffer_usage = src->explicit_global_buffer_usage;
+    dst->clear_semaphore_value = src->clear_semaphore_value;
+    dst->chunk = src->chunk;
 }
 
 struct vkd3d_memory_free_range
@@ -1028,6 +1045,10 @@ bool vkd3d_allocate_image_memory_prefers_dedicated(struct d3d12_device *device,
         D3D12_HEAP_FLAGS heap_flags, const VkMemoryRequirements *requirements);
 HRESULT vkd3d_allocate_heap_memory(struct d3d12_device *device, struct vkd3d_memory_allocator *allocator,
         const struct vkd3d_allocate_heap_memory_info *info, struct vkd3d_memory_allocation *allocation);
+HRESULT vkd3d_memory_allocation_create_global_buffer(struct vkd3d_memory_allocation *allocation,
+        struct d3d12_device *device, struct vkd3d_memory_allocator *allocator,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        VkDeviceSize alignment);
 
 HRESULT vkd3d_memory_allocator_init(struct vkd3d_memory_allocator *allocator, struct d3d12_device *device);
 void vkd3d_memory_allocator_cleanup(struct vkd3d_memory_allocator *allocator, struct d3d12_device *device);
@@ -1062,6 +1083,8 @@ struct d3d12_heap
 
     D3D12_HEAP_DESC desc;
     struct vkd3d_memory_allocation allocation;
+    pthread_mutex_t global_buffer_lock;
+    uint32_t global_buffer_ready;
 
     priority_info priority;
 
@@ -1079,6 +1102,7 @@ struct d3d12_heap
 
 HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
         void *host_address, struct d3d12_heap **heap);
+HRESULT d3d12_heap_ensure_global_buffer(struct d3d12_heap *heap);
 HRESULT d3d12_device_validate_custom_heap_type(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties);
 
@@ -1097,6 +1121,15 @@ static inline struct d3d12_heap *impl_from_ID3D12Heap1(ID3D12Heap1 *iface)
 static inline struct d3d12_heap *impl_from_ID3D12Heap(ID3D12Heap *iface)
 {
     return impl_from_ID3D12Heap1((ID3D12Heap1 *)iface);
+}
+
+/* NULL when the pageable object is not a heap of ours. */
+static inline struct d3d12_heap *unsafe_impl_from_ID3D12Pageable_heap(ID3D12Pageable *iface)
+{
+    extern CONST_VTBL struct ID3D12Heap1Vtbl d3d12_heap_vtbl;
+    if (!iface || iface->lpVtbl != (const void *)&d3d12_heap_vtbl)
+        return NULL;
+    return impl_from_ID3D12Heap((ID3D12Heap *)iface);
 }
 
 enum vkd3d_resource_flag
@@ -1156,6 +1189,7 @@ struct d3d12_sparse_info
 
 struct vkd3d_view_map
 {
+    struct d3d12_resource *cp_reflection_resource;
     spinlock_t spinlock;
     struct hash_map map;
 #ifdef VKD3D_ENABLE_DESCRIPTOR_QA
@@ -1324,6 +1358,15 @@ static inline struct d3d12_resource *impl_from_ID3D12Resource(ID3D12Resource *if
     return impl_from_ID3D12Resource2((ID3D12Resource2 *)iface);
 }
 
+/* NULL when the pageable object is not a resource of ours. */
+static inline struct d3d12_resource *unsafe_impl_from_ID3D12Pageable_resource(ID3D12Pageable *iface)
+{
+    extern CONST_VTBL struct ID3D12Resource2Vtbl d3d12_resource_vtbl;
+    if (!iface || iface->lpVtbl != (const void *)&d3d12_resource_vtbl)
+        return NULL;
+    return impl_from_ID3D12Resource((ID3D12Resource *)iface);
+}
+
 HRESULT vkd3d_allocate_device_memory(struct d3d12_device *device,
         VkDeviceSize size, VkMemoryPropertyFlags type_flags, uint32_t type_mask,
         void *pNext, bool respect_budget, struct vkd3d_device_memory_allocation *allocation);
@@ -1335,6 +1378,9 @@ HRESULT vkd3d_allocate_internal_buffer_memory(struct d3d12_device *device, VkBuf
 HRESULT vkd3d_create_buffer(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         const D3D12_RESOURCE_DESC1 *desc, const char *tag, VkBuffer *vk_buffer);
+HRESULT vkd3d_get_buffer_memory_requirements(struct d3d12_device *device,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        const D3D12_RESOURCE_DESC1 *desc, VkMemoryRequirements *memory_requirements);
 HRESULT vkd3d_create_buffer_explicit_usage(struct d3d12_device *device,
         VkBufferUsageFlags2KHR vk_usage, VkDeviceSize vk_size, const char *tag, VkBuffer *vk_buffer);
 HRESULT vkd3d_get_image_allocation_info(struct d3d12_device *device,
@@ -1352,6 +1398,7 @@ enum vkd3d_view_type
 
 struct vkd3d_view
 {
+    struct d3d12_resource *cp_reflection_resource;
     LONG refcount;
     enum vkd3d_view_type type;
     struct vkd3d_cookie cookie;
@@ -2451,6 +2498,8 @@ struct d3d12_pipeline_state
     bool root_signature_compat_hash_is_dxbc_derived;
     bool pso_is_loaded_from_cached_blob;
     bool pso_is_fully_dynamic;
+    bool require_cached_pso_hit;
+    bool cached_pso_compile_required;
 
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
@@ -2582,6 +2631,85 @@ static inline struct d3d12_pipeline_state *impl_from_ID3D12PipelineState(ID3D12P
 /* ID3D12PipelineLibrary */
 typedef ID3D12PipelineLibrary1 d3d12_pipeline_library_iface;
 
+struct vkd3d_spirv_cache_entry;
+
+struct vkd3d_spirv_disk_cache_item
+{
+    uint64_t hash;
+    void *data;
+    size_t size;
+};
+
+/* Persists SPIR-V stage cache entries in a stream archive when the application manages pipeline caches itself.
+ * Entries are found through an index which the disk thread builds once at startup and never changes afterwards,
+ * and written by the disk thread, so lookups and stores take no lock over file I/O. */
+struct vkd3d_spirv_disk_cache
+{
+    struct d3d12_device *device;
+    struct vkd3d_memory_mapped_file mapped_file;
+    struct hash_map index;
+    uint32_t index_ready;
+    uint32_t cancellation_point;
+
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    pthread_cond_t index_cond;
+    bool thread_active;
+    struct vkd3d_spirv_disk_cache_item *items;
+    size_t items_count;
+    size_t items_size;
+    size_t items_bytes;
+
+    FILE *write_file;
+    bool attempted_write;
+    uint64_t archive_bytes;
+    char read_path[VKD3D_PATH_MAX];
+    char write_path[VKD3D_PATH_MAX];
+};
+
+void vkd3d_spirv_disk_cache_init(struct vkd3d_spirv_disk_cache *cache, struct d3d12_device *device);
+void vkd3d_spirv_disk_cache_cleanup(struct vkd3d_spirv_disk_cache *cache);
+bool vkd3d_spirv_disk_cache_find(struct vkd3d_spirv_disk_cache *cache, uint64_t hash,
+        const void **data, size_t *size);
+/* Takes ownership of data. */
+void vkd3d_spirv_disk_cache_store(struct vkd3d_spirv_disk_cache *cache, uint64_t hash, void *data, size_t size);
+static inline bool vkd3d_spirv_disk_cache_is_enabled(const struct vkd3d_spirv_disk_cache *cache)
+{
+    return cache->device != NULL;
+}
+
+size_t vkd3d_compute_size_varint(const uint32_t *words, size_t word_count);
+uint8_t *vkd3d_encode_varint(uint8_t *buffer, const uint32_t *words, size_t word_count);
+bool vkd3d_decode_varint(uint32_t *words, size_t words_size, const uint8_t *buffer, size_t buffer_size);
+
+#define VKD3D_SPIRV_CACHE_BUCKET_COUNT 4096u
+#define VKD3D_SPIRV_CACHE_MAX_BYTES (512u * 1024u * 1024u)
+
+struct vkd3d_spirv_cache
+{
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    struct vkd3d_spirv_cache_entry **buckets;
+    struct list lru_list;
+    size_t total_bytes;
+    size_t peak_bytes;
+    size_t entry_count;
+    /* Counted under mutex, logged every VKD3D_SPIRV_CACHE_LOG_INTERVAL lookups and at cleanup. */
+    uint64_t lookups;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t waits;
+    uint64_t evictions;
+    uint64_t disk_hits;
+    uint64_t disk_stores;
+    struct vkd3d_spirv_disk_cache disk;
+    bool initialized;
+};
+
+void vkd3d_spirv_cache_init(struct vkd3d_spirv_cache *cache, struct d3d12_device *device);
+void vkd3d_spirv_cache_cleanup(struct vkd3d_spirv_cache *cache);
+
 struct vkd3d_pipeline_library_disk_cache_item
 {
     struct d3d12_pipeline_state *state;
@@ -2667,7 +2795,8 @@ HRESULT d3d12_pipeline_library_create(struct d3d12_device *device, const void *b
 VkResult vkd3d_create_pipeline_cache(struct d3d12_device *device,
         size_t size, const void *data, VkPipelineCache *cache);
 HRESULT vkd3d_create_pipeline_cache_from_d3d12_desc(struct d3d12_device *device,
-        const struct d3d12_cached_pipeline_state *state, VkPipelineCache *cache);
+        const struct d3d12_cached_pipeline_state *state, VkPipelineCache *cache,
+        bool *has_pipeline_cache_data);
 HRESULT vkd3d_get_cached_spirv_code_from_d3d12_desc(
         const struct d3d12_cached_pipeline_state *state,
         VkShaderStageFlagBits stage,
@@ -2790,9 +2919,42 @@ struct vkd3d_descriptor_heap_meta_allocation
 };
 
 /* ID3D12CommandAllocator */
+/* Four CBVs per version. Bound spare heap space to 32K descriptors.
+ * If the pool or a page fills, later draws keep the public buffers. */
+#define CP_VIEW_ROWS 128u
+#define CP_VIEW_PAGES 64u
+#define CP_VIEW_COUNT (CP_VIEW_PAGES * CP_VIEW_ROWS * 4u)
+struct cp_view_page
+{
+    uint32_t held;
+    struct cp_view_page *next;
+    /* Check other buffer slots at submit, once descriptors are final. */
+    uint32_t last[22], slots[4096], slot_count;
+};
+struct cp_view_record
+{
+    struct d3d12_descriptor_heap *heap;
+    struct cp_view_page *page;
+    const struct vkd3d_descriptor_metadata_view *views;
+    uint32_t count, must, start[CP_VIEW_ROWS];
+    bool primary[CP_VIEW_ROWS];
+    uint64_t dst, src;
+    ID3D12Resource *resource;
+    ID3D12Resource *overwritten;
+    uint64_t overwrite_dst;
+    unsigned int texture_steps;
+    struct d3d12_resource *textures[2];
+    uint64_t tex_mem[2];
+    uintptr_t upload_mem, public_mem;
+    bool mixed_release;
+    unsigned int phase, width, layer, draws;
+    bool invalid, mapped, released, hdr, cut, hdr_done;
+};
+
 struct d3d12_command_allocator
 {
     ID3D12CommandAllocator ID3D12CommandAllocator_iface;
+    struct cp_view_page *cp_view_owned;
     LONG refcount;
     LONG internal_refcount;
 
@@ -3317,7 +3479,7 @@ enum
     VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE = 1u << 0,
 };
 
-#define VKD3D_MAX_COMMAND_LIST_SEQUENCES 2
+#define VKD3D_MAX_COMMAND_LIST_SEQUENCES 4
 
 #define VKD3D_COMMAND_COST_LOW              (1u)
 #define VKD3D_COMMAND_COST_HIGH             (16u)
@@ -3369,8 +3531,20 @@ struct d3d12_command_list_clear_uav_tracking
     bool has_visible_clear_stage;
 };
 
+struct cp_reflection_record
+{
+    unsigned stage;
+    struct d3d12_descriptor_heap *heap;
+    const struct vkd3d_descriptor_metadata_view *views;
+    uint32_t table[4][7];
+    struct d3d12_resource *a[6], *half, *constants, *inputs[4];
+};
+
 struct d3d12_command_list_sequence
 {
+    struct cp_reflection_record reflections;
+    struct cp_view_record view_versions;
+    bool cp_view_started;
     /* A command list can be split into multiple sequences of
      * init -> command -> init -> command.
      * This facilitates batching.
@@ -6020,6 +6194,7 @@ struct d3d12_device
     struct vkd3d_sampler_state sampler_state;
     struct vkd3d_shader_debug_ring debug_ring;
     struct vkd3d_pipeline_library_disk_cache disk_cache;
+    struct vkd3d_spirv_cache spirv_cache;
     struct vkd3d_global_descriptor_buffer global_descriptor_buffer;
     struct vkd3d_address_binding_tracker address_binding_tracker;
     rwlock_t vertex_input_lock;
@@ -7354,6 +7529,7 @@ bool d3d12_device_allow_emulated_vrs_tier_2(struct d3d12_device *device);
 bool d3d12_device_allow_emulated_barycentrics(struct d3d12_device *device);
 bool vkd3d_application_has_broken_wave128(void);
 bool vkd3d_application_requires_min16_denorms(void);
+bool d3d12_device_uses_view_versions(const struct d3d12_device *device);
 bool vkd3d_application_attempts_complex_multiview(void);
 bool d3d12_device_uses_borealis_queue_policy(const struct d3d12_device *device);
 void d3d12_device_init_workarounds(struct d3d12_device *device);

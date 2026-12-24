@@ -203,50 +203,52 @@ VkBufferUsageFlags2 vkd3d_device_get_buffer_usage(struct d3d12_device *device, c
     return usage;
 }
 
-HRESULT vkd3d_create_buffer(struct d3d12_device *device,
-        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
-        const D3D12_RESOURCE_DESC1 *desc, const char *tag, VkBuffer *vk_buffer)
+struct vkd3d_buffer_create_info_storage
 {
-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-    VkBufferDeviceAddressAlignmentAllocateInfoVALVE alignment_info;
-    VkExternalMemoryBufferCreateInfo external_info;
-    const bool sparse_resource = !heap_properties;
-    VkBufferUsageFlags2CreateInfo buffer_usage;
     VkBufferCreateInfo buffer_info;
-    VkResult vr;
+    VkBufferUsageFlags2CreateInfo buffer_usage;
+    VkExternalMemoryBufferCreateInfo external_info;
+    VkBufferDeviceAddressAlignmentAllocateInfoVALVE alignment_info;
+};
 
-    memset(&buffer_usage, 0, sizeof(buffer_usage));
-    buffer_usage.sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO;
-    buffer_usage.usage = vkd3d_device_get_buffer_usage(device, heap_properties);
+static HRESULT vkd3d_fill_buffer_create_info(struct d3d12_device *device,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        const D3D12_RESOURCE_DESC1 *desc, struct vkd3d_buffer_create_info_storage *storage)
+{
+    const bool sparse_resource = !heap_properties;
 
-    memset(&buffer_info, 0, sizeof(buffer_info));
-    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    buffer_info.size = desc->Width;
-    vk_prepend_struct(&buffer_info, &buffer_usage);
+    memset(&storage->buffer_usage, 0, sizeof(storage->buffer_usage));
+    storage->buffer_usage.sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO;
+    storage->buffer_usage.usage = vkd3d_device_get_buffer_usage(device, heap_properties);
+
+    memset(&storage->buffer_info, 0, sizeof(storage->buffer_info));
+    storage->buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    storage->buffer_info.size = desc->Width;
+    vk_prepend_struct(&storage->buffer_info, &storage->buffer_usage);
 
     /* This is only used by OpenExistingHeapFrom*,
      * and external host memory is the only way for us to do CROSS_ADAPTER. */
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)
     {
-        external_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-        external_info.pNext = NULL;
-        external_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-        vk_prepend_struct(&buffer_info, &external_info);
+        storage->external_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        storage->external_info.pNext = NULL;
+        storage->external_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        vk_prepend_struct(&storage->buffer_info, &storage->external_info);
     }
 
     if (sparse_resource)
     {
-        buffer_info.flags |= VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+        storage->buffer_info.flags |= VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
                 VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                 VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
-        buffer_info.size = adjust_sparse_buffer_size(buffer_info.size);
+        storage->buffer_info.size = adjust_sparse_buffer_size(storage->buffer_info.size);
 
         if (device->device_info.buffer_device_address_allocation_alignment_features.bufferDeviceAddressAllocationAlignment)
         {
-            alignment_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE;
-            alignment_info.pNext = NULL;
-            alignment_info.alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-            vk_prepend_struct(&buffer_info, &alignment_info);
+            storage->alignment_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE;
+            storage->alignment_info.pNext = NULL;
+            storage->alignment_info.alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+            vk_prepend_struct(&storage->buffer_info, &storage->alignment_info);
         }
     }
 
@@ -259,15 +261,15 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
 
     if (device->concurrent_queue_family_buffer_count > 1)
     {
-        buffer_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
-        buffer_info.queueFamilyIndexCount = device->concurrent_queue_family_buffer_count;
-        buffer_info.pQueueFamilyIndices = device->concurrent_queue_family_indices_buffer;
+        storage->buffer_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        storage->buffer_info.queueFamilyIndexCount = device->concurrent_queue_family_buffer_count;
+        storage->buffer_info.pQueueFamilyIndices = device->concurrent_queue_family_indices_buffer;
     }
     else
     {
-        buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        buffer_info.queueFamilyIndexCount = 0;
-        buffer_info.pQueueFamilyIndices = NULL;
+        storage->buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        storage->buffer_info.queueFamilyIndexCount = 0;
+        storage->buffer_info.pQueueFamilyIndices = NULL;
     }
 
     if (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
@@ -279,10 +281,50 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
                 desc->Width, device->device_info.vulkan_1_3_properties.maxBufferSize);
     }
 
+    return S_OK;
+}
+
+HRESULT vkd3d_get_buffer_memory_requirements(struct d3d12_device *device,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        const D3D12_RESOURCE_DESC1 *desc, VkMemoryRequirements *memory_requirements)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_buffer_create_info_storage storage;
+    VkDeviceBufferMemoryRequirements req_info;
+    VkMemoryRequirements2 req2;
+    HRESULT hr;
+
+    if (FAILED(hr = vkd3d_fill_buffer_create_info(device, heap_properties, heap_flags, desc, &storage)))
+        return hr;
+
+    req_info.sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS;
+    req_info.pNext = NULL;
+    req_info.pCreateInfo = &storage.buffer_info;
+
+    req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    req2.pNext = NULL;
+
+    VK_CALL(vkGetDeviceBufferMemoryRequirements(device->vk_device, &req_info, &req2));
+    *memory_requirements = req2.memoryRequirements;
+    return S_OK;
+}
+
+HRESULT vkd3d_create_buffer(struct d3d12_device *device,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        const D3D12_RESOURCE_DESC1 *desc, const char *tag, VkBuffer *vk_buffer)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_buffer_create_info_storage storage;
+    VkResult vr;
+    HRESULT hr;
+
+    if (FAILED(hr = vkd3d_fill_buffer_create_info(device, heap_properties, heap_flags, desc, &storage)))
+        return hr;
+
     /* In case we get address binding callbacks, ensure driver knows it's not a sparse bind that happens async. */
     vkd3d_address_binding_tracker_mark_user_thread();
 
-    if ((vr = VK_CALL(vkCreateBuffer(device->vk_device, &buffer_info, NULL, vk_buffer))) < 0)
+    if ((vr = VK_CALL(vkCreateBuffer(device->vk_device, &storage.buffer_info, NULL, vk_buffer))) < 0)
     {
         WARN("Failed to create Vulkan buffer, vr %d.\n", vr);
         *vk_buffer = VK_NULL_HANDLE;
@@ -1507,6 +1549,7 @@ static bool vkd3d_view_entry_compare(const void *key, const struct hash_map_entr
 
 HRESULT vkd3d_view_map_init(struct vkd3d_view_map *view_map)
 {
+    view_map->cp_reflection_resource = NULL;
     view_map->spinlock = 0;
     hash_map_init(&view_map->map, &vkd3d_view_entry_hash, &vkd3d_view_entry_compare, sizeof(struct vkd3d_view_entry));
     return S_OK;
@@ -1608,6 +1651,8 @@ struct vkd3d_view *vkd3d_view_map_create_view2(struct vkd3d_view_map *view_map,
 
         case VKD3D_VIEW_TYPE_IMAGE:
             success = vkd3d_create_texture_view(device, &key->u.texture, &view);
+            if (success)
+                view->cp_reflection_resource = view_map->cp_reflection_resource;
             break;
 
         case VKD3D_VIEW_TYPE_SAMPLER:
@@ -4158,6 +4203,7 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device, uint32_t flags
         vkd3d_free(object);
         return hr;
     }
+    object->view_map.cp_reflection_resource = object;
 
     if (FAILED(hr = vkd3d_private_store_init(&object->private_store)))
     {
@@ -4710,7 +4756,17 @@ HRESULT d3d12_resource_create_placed(struct d3d12_device *device, const D3D12_RE
         required_size = desc->Width;
     }
 
-    vkd3d_memory_allocation_slice(&object->mem, &heap->allocation, heap_offset, required_size);
+    if (!d3d12_resource_is_texture(object) || (object->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY))
+    {
+        if (FAILED(hr = d3d12_heap_ensure_global_buffer(heap)))
+            goto fail;
+
+        vkd3d_memory_allocation_slice(&object->mem, &heap->allocation, heap_offset, required_size);
+    }
+    else
+    {
+        vkd3d_memory_allocation_slice_without_buffer(&object->mem, &heap->allocation, heap_offset, required_size);
+    }
 
     if (d3d12_resource_is_texture(object))
     {
@@ -4903,6 +4959,7 @@ static struct vkd3d_view *vkd3d_view_create(enum vkd3d_view_type type)
     if ((view = vkd3d_malloc(sizeof(*view))))
     {
         view->refcount = 1;
+        view->cp_reflection_resource = NULL;
         view->type = type;
         view->cookie = vkd3d_allocate_cookie();
     }
@@ -9475,6 +9532,10 @@ static HRESULT d3d12_descriptor_heap_create_descriptor_buffer(struct d3d12_descr
         return S_OK;
 
     descriptor_count = descriptor_heap->desc.NumDescriptors;
+    if (descriptor_count == VKD3D_MIN_VIEW_DESCRIPTOR_COUNT && d3d12_device_uses_view_versions(device) &&
+            descriptor_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            (descriptor_heap->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+        descriptor_count += CP_VIEW_COUNT;
     if (descriptor_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
             d3d12_descriptor_heap_require_padding_descriptors(device))
     {

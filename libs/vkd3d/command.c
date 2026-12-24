@@ -44,11 +44,15 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
  * a source + destination memory barrier per copy without incurring a barrier flush.
  * A barrier flush breaks our ability to eliminate redundant transitions for e.g. source and dest copies. */
 #define MAX_BATCHED_IMAGE_BARRIERS (VKD3D_COPY_TEXTURE_REGION_MAX_BATCH_SIZE * 2)
+/* Independent global barriers are kept apart, since fusing A -> B and C -> D also blocks B on C and D on A.
+ * Barriers beyond this count are fused into the last one. */
+#define MAX_BATCHED_MEMORY_BARRIERS 8
 struct d3d12_command_list_barrier_batch
 {
     VkImageMemoryBarrier2 vk_image_barriers[MAX_BATCHED_IMAGE_BARRIERS];
-    VkMemoryBarrier2 vk_memory_barrier;
+    VkMemoryBarrier2 vk_memory_barriers[MAX_BATCHED_MEMORY_BARRIERS];
     uint32_t image_barrier_count;
+    uint32_t memory_barrier_count;
 };
 
 static void d3d12_command_list_barrier_batch_init(struct d3d12_command_list_barrier_batch *batch);
@@ -2471,7 +2475,8 @@ static void d3d12_command_list_begin_new_sequence(struct d3d12_command_list *lis
     VkCommandBufferBeginInfo begin_info;
     VkResult vr;
 
-    if (list->cmd.iteration_count >= VKD3D_MAX_COMMAND_LIST_SEQUENCES)
+    if (list->cmd.iteration_count >= VKD3D_MAX_COMMAND_LIST_SEQUENCES ||
+        (list->cmd.iteration_count >= 2 && !list->cmd.view_versions.phase && !list->cmd.view_versions.cut))
     {
         assert(!fallback);
         return;
@@ -2834,11 +2839,20 @@ static void d3d12_command_list_allocator_destroyed(struct d3d12_command_list *li
     memset(&list->cmd, 0, sizeof(list->cmd));
 }
 
+static struct cp_view_page cp_view_pages[CP_VIEW_PAGES];
+
 static void d3d12_command_allocator_free_resources(struct d3d12_command_allocator *allocator)
 {
     struct d3d12_device *device = allocator->device;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     unsigned int i;
+
+    while (allocator->cp_view_owned)
+    {
+        struct cp_view_page *page = allocator->cp_view_owned;
+        allocator->cp_view_owned = page->next;
+        vkd3d_atomic_uint32_store_explicit(&page->held, 0, vkd3d_memory_order_release);
+    }
 
     for (i = 0; i < allocator->buffer_view_count; ++i)
     {
@@ -6519,6 +6533,7 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
                 *stages |= queue_shader_stages;
                 *access |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
                 if ((vk_queue_flags & VK_QUEUE_COMPUTE_BIT) &&
+                        (!resource || d3d12_resource_is_buffer(resource)) &&
                         d3d12_device_supports_ray_tracing_tier_1_0(device))
                 {
                     /* UNORDERED_ACCESS state is also used for scratch buffers.
@@ -7946,6 +7961,933 @@ static void d3d12_command_list_update_inline_redzone(struct d3d12_command_list *
     bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_INLINE_REDZONE;
 }
 
+/* These shaders use only the 864-byte view prefix. A shader outside
+ * this profile keeps the public upload and the recorded order. */
+static bool cp_view_vs(uint64_t hash)
+{
+    switch (hash)
+    {
+        case UINT64_C(0x0022987d17019ace):
+        case UINT64_C(0x06a15e665525e5ab):
+        case UINT64_C(0x092425b91a40cba2):
+        case UINT64_C(0x0c12dc897bdce7da):
+        case UINT64_C(0x0f5db97c8f3f133f):
+        case UINT64_C(0x0f65bb3e8a487338):
+        case UINT64_C(0x1398a583afd4ec26):
+        case UINT64_C(0x1af592815249d5cb):
+        case UINT64_C(0x22568cfb5926d26d):
+        case UINT64_C(0x22a8164f026afb7f):
+        case UINT64_C(0x24ded32eae7e3e0c):
+        case UINT64_C(0x2b8fd1b1fd4e06e7):
+        case UINT64_C(0x314e46153e61aa8f):
+        case UINT64_C(0x33d09d430630c471):
+        case UINT64_C(0x35900f9a514322e1):
+        case UINT64_C(0x360e65e359ae63dc):
+        case UINT64_C(0x36d9a86fe89fe896):
+        case UINT64_C(0x3999a281bb33dd61):
+        case UINT64_C(0x3a9e5e18df2e8bb1):
+        case UINT64_C(0x43d9af8c59786695):
+        case UINT64_C(0x47aa842c909e6553):
+        case UINT64_C(0x48825581f24f00a1):
+        case UINT64_C(0x4c0160867343237c):
+        case UINT64_C(0x4c2fedc57c7d8271):
+        case UINT64_C(0x4c4540e560aca45a):
+        case UINT64_C(0x4e47b60e0471d060):
+        case UINT64_C(0x52f9b21da21f5784):
+        case UINT64_C(0x64b7ca0363f046bb):
+        case UINT64_C(0x6503b07dc10b6823):
+        case UINT64_C(0x66046be6f37adac4):
+        case UINT64_C(0x683660a9918efe15):
+        case UINT64_C(0x6eb648388f8aa854):
+        case UINT64_C(0x6f1bb990f85cd0ca):
+        case UINT64_C(0x7568c307c37de72c):
+        case UINT64_C(0x82bf299eeac48c15):
+        case UINT64_C(0x9285bd1d217564af):
+        case UINT64_C(0x929823478eb49985):
+        case UINT64_C(0x92cc0222483f94d0):
+        case UINT64_C(0x9f4a7ee0cedf3788):
+        case UINT64_C(0xa0df4567b66f4de4):
+        case UINT64_C(0xa28da89c77c8ef5e):
+        case UINT64_C(0xa3e448c45519e621):
+        case UINT64_C(0xa537dceb7bfa034e):
+        case UINT64_C(0xa7286e43392e197e):
+        case UINT64_C(0xa75b72d09a87e1e5):
+        case UINT64_C(0xa8a05beb5a418210):
+        case UINT64_C(0xb771380d98790b0d):
+        case UINT64_C(0xb83ed06230f064bf):
+        case UINT64_C(0xbb606d22b8cd015d):
+        case UINT64_C(0xbdf9be90015a3c32):
+        case UINT64_C(0xc358615f55bfd51f):
+        case UINT64_C(0xc576b50ed6cf5cde):
+        case UINT64_C(0xcaa4f3d52fe0bd80):
+        case UINT64_C(0xcf46d1d9e758179e):
+        case UINT64_C(0xd211d0cab1c3041b):
+        case UINT64_C(0xd59522db116ea302):
+        case UINT64_C(0xd81baba1950e7bbf):
+        case UINT64_C(0xda73d84b437ac9b5):
+        case UINT64_C(0xdaa965f39b9e1fc7):
+        case UINT64_C(0xe20dd43f94921b10):
+        case UINT64_C(0xe7f865acbcc235c4):
+        case UINT64_C(0xe8b32c43bbbc2146):
+        case UINT64_C(0xe976da9487552fbe):
+        case UINT64_C(0xf0cf5f3b15f25857):
+        case UINT64_C(0xf19896ba64fad837):
+        case UINT64_C(0xf4f9bd9626228738):
+        case UINT64_C(0xf5da6ffe1137c61e):
+        case UINT64_C(0xf75eec969314bb38):
+        case UINT64_C(0xf8370943d72a38a9):
+        case UINT64_C(0xfa8b448876a69753):
+        case UINT64_C(0xfa90345e376605fe):
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool cp_view_ps(uint64_t hash)
+{
+    switch (hash)
+    {
+        case UINT64_C(0x0000000000000000):
+        case UINT64_C(0x10529dd38456a68b):
+        case UINT64_C(0x17c2f13accbf3e32):
+        case UINT64_C(0x1ef14db75acdef90):
+        case UINT64_C(0x3f32930050a451f0):
+        case UINT64_C(0x48ed35a2db5ba1f8):
+        case UINT64_C(0x523efe5000167c5a):
+        case UINT64_C(0x5e772d2fd4e66f99):
+        case UINT64_C(0x6a71639cabcd474d):
+        case UINT64_C(0x6f7df9af236b986d):
+        case UINT64_C(0x6fcbf245300285c8):
+        case UINT64_C(0x76cb03cd277b2a68):
+        case UINT64_C(0x7cdc0f19e8229ff2):
+        case UINT64_C(0x8a47df4dea33c4da):
+        case UINT64_C(0x9582aad7e7a32670):
+        case UINT64_C(0x965c87041e07b524):
+        case UINT64_C(0x97b1ffe7aed173cd):
+        case UINT64_C(0xa2392a0ae6d51fbc):
+        case UINT64_C(0xa497e1f0a02fe9e7):
+        case UINT64_C(0xb6bff83aaaa20cab):
+        case UINT64_C(0xbf99b714bb1d116a):
+        case UINT64_C(0xc3d33c6a0ddf2ab8):
+        case UINT64_C(0xcc17aa97cdfe22cc):
+        case UINT64_C(0xdae84d8031143b17):
+        case UINT64_C(0xe3fb6ff0f338f96e):
+        case UINT64_C(0xf754924599b7680b):
+        case UINT64_C(0xf7af227b282aaaad):
+        case UINT64_C(0xfdcfbd38ba93657e):
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* A page belongs to a command allocator until its recorded lists retire.
+ * Exhaustion leaves the draw on its original tables. */
+static bool cp_view_page_get(struct d3d12_command_list *list)
+{
+    struct cp_view_record *v = &list->cmd.view_versions;
+    struct d3d12_command_allocator *a = list->allocator;
+    uint32_t k, j;
+    if (v->page)
+        return true;
+    for (k = 0; k < CP_VIEW_PAGES; k++)
+    {
+        j = ((uintptr_t)a / 128 + k) % CP_VIEW_PAGES;
+        if (!vkd3d_atomic_uint32_compare_exchange(&cp_view_pages[j].held, 0, 1, vkd3d_memory_order_acq_rel,
+                                                  vkd3d_memory_order_relaxed))
+        {
+            v->page = &cp_view_pages[j];
+            v->page->slot_count = 0;
+            memset(v->page->last, 0xff, sizeof(v->page->last));
+            v->page->next = a->cp_view_owned;
+            a->cp_view_owned = v->page;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool cp_view_cbv_table(const struct vkd3d_shader_descriptor_table *t)
+{
+    const struct vkd3d_shader_resource_binding *r;
+    if (t->binding_count != 1)
+        return false;
+    r = t->first_binding;
+    return r->type == VKD3D_SHADER_DESCRIPTOR_TYPE_CBV && !r->descriptor_offset && r->register_count == 4;
+}
+
+static uint32_t cp_view_private_slot(const struct cp_view_record *v, uint32_t i)
+{
+    return VKD3D_MIN_VIEW_DESCRIPTOR_COUNT + ((v->page - cp_view_pages) * CP_VIEW_ROWS + i) * 4;
+}
+
+static uint32_t cp_view_table(struct d3d12_command_list *list, struct vkd3d_pipeline_bindings *b,
+                              const struct vkd3d_shader_descriptor_table *t, uint32_t start)
+{
+    struct cp_view_record *v = &list->cmd.view_versions;
+    unsigned int i;
+    if (!v->mapped || b != &list->graphics_bindings)
+        return start;
+    if (t->table_index && t->table_index != 18)
+    {
+        /* Union of buffer loads in the shadow shaders above, indexed
+         * by descriptor table and slot. Tables 0 and 18 are handled
+         * below. A bound but unread slot can contain an old view. */
+        static const uint32_t masks[22] = {
+            [1] = 1, [2] = 1, [3] = 1, [4] = 0x33, [6] = 1u << 2,
+            [8] = (1u << 23) | (1u << 24), [19] = 1, [21] = 1,
+        };
+        struct cp_view_page *page = v->page;
+        uint32_t table = t->table_index;
+        if (v->phase == 2 && !v->invalid && table < ARRAY_SIZE(masks) && masks[table] &&
+            (start == UINT32_MAX || page->last[table] != start))
+        {
+            uint32_t mask = masks[table];
+            page->last[table] = start;
+            while (mask)
+            {
+                uint32_t offset = vkd3d_bitmask_iter32(&mask);
+                if (start >= VKD3D_MIN_VIEW_DESCRIPTOR_COUNT - offset || page->slot_count == ARRAY_SIZE(page->slots))
+                {
+                    v->invalid = true;
+                    break;
+                }
+                page->slots[page->slot_count++] = start + offset;
+            }
+        }
+        return start;
+    }
+    if (!cp_view_cbv_table(t) || start > VKD3D_MIN_VIEW_DESCRIPTOR_COUNT - 4 ||
+        v->heap != list->descriptor_heap.buffers.resource.heap)
+    {
+        v->invalid = true;
+        return start;
+    }
+    for (i = 0; i < v->count; i++)
+        if (v->start[i] == start)
+            break;
+    if (i == CP_VIEW_ROWS)
+    {
+        v->invalid = true;
+        return start;
+    }
+    if (i == v->count)
+        v->start[v->count++] = start;
+    if (!t->table_index)
+    {
+        v->must = 1;
+        v->primary[i] = true;
+    }
+    return cp_view_private_slot(v, i);
+}
+
+static void cp_view_enable(struct d3d12_command_list *list, bool enable)
+{
+    if (list->cmd.view_versions.mapped != enable)
+    {
+        list->cmd.view_versions.mapped = enable;
+        list->graphics_bindings.dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
+    }
+}
+
+static void cp_view_draw(struct d3d12_command_list *list, bool indexed)
+{
+    struct cp_view_record *v = &list->cmd.view_versions;
+    const struct d3d12_descriptor_heap *h = list->descriptor_heap.buffers.resource.heap;
+    const struct d3d12_root_signature *rs = list->graphics_bindings.root_signature;
+    const struct d3d12_graphics_pipeline_state *g;
+    uint64_t vs = 0, ps = 0;
+    uint32_t i, layer;
+    if (!v->phase && !v->hdr)
+        return;
+    if (!list->cbv_srv_uav_descriptors_view || v->invalid || v->released || v->phase == 1 || !rs || !h ||
+        !list->state || !d3d12_pipeline_state_is_graphics(list->state) ||
+        h->desc.NumDescriptors != VKD3D_MIN_VIEW_DESCRIPTOR_COUNT || h->sets[0].stride != 128 ||
+        h->sets[1].stride != 32 || !h->sets[1].mapped_set || h->sets[1].mapped_set != h->fast_pointer_bank[1] ||
+        rs->root_descriptor_raw_va_mask || rs->root_descriptor_push_mask || rs->hoist_info.num_desc ||
+        (rs->descriptor_table_mask & 0x40001) != 0x40001 ||
+        !cp_view_cbv_table(root_signature_get_descriptor_table(rs, 0)) ||
+        !cp_view_cbv_table(root_signature_get_descriptor_table(rs, 18)) ||
+        root_signature_get_descriptor_table(rs, 0)->table_index != 0 ||
+        root_signature_get_descriptor_table(rs, 18)->table_index != 18 || (v->heap && v->heap != h))
+    {
+        goto refuse;
+    }
+    g = &list->state->graphics;
+    for (i = 0; i < g->stage_count; i++)
+    {
+        if (g->stages[i].stage == VK_SHADER_STAGE_VERTEX_BIT)
+            vs = g->code[i].meta.hash;
+        else if (g->stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+            ps = g->code[i].meta.hash;
+        else
+        {
+            goto refuse;
+        }
+    }
+    if (v->hdr)
+    {
+        if (indexed || vs != UINT64_C(0xafbff208f12be734) ||
+            ps != (v->draws ? UINT64_C(0x971f4d598b878242) : UINT64_C(0xb3c3371af89f32f1)) || v->draws >= 2)
+        {
+            goto refuse;
+        }
+    }
+    else
+    {
+        if (!indexed || !list->dsv.view || list->fb_width != list->fb_height ||
+            (list->fb_width != 4096 && list->fb_width != 2048) || list->dsv.layer_count != 1 || !cp_view_vs(vs) ||
+            !cp_view_ps(ps))
+        {
+            goto refuse;
+        }
+        layer = list->dsv.view->info.texture.layer_idx;
+        if (v->draws && (v->width != list->fb_width || v->layer != layer))
+        {
+            goto refuse;
+        }
+        v->layer = layer;
+        v->width = list->fb_width;
+    }
+    if (!cp_view_page_get(list))
+    {
+        goto refuse;
+    }
+    v->heap = list->descriptor_heap.buffers.resource.heap;
+    v->views = list->cbv_srv_uav_descriptors_view;
+    v->draws++;
+    cp_view_enable(list, true);
+    return;
+refuse:
+    v->invalid = true;
+    cp_view_enable(list, false);
+}
+
+static bool cp_view_transition(const D3D12_RESOURCE_BARRIER *b, ID3D12Resource *res, UINT before, UINT after)
+{
+    return b->Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && !b->Flags && b->Transition.pResource == res &&
+           b->Transition.StateBefore == before && b->Transition.StateAfter == after &&
+           (b->Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+            (!b->Transition.Subresource && res && d3d12_resource_is_buffer(impl_from_ID3D12Resource(res))));
+}
+
+/* The next list may start with a depth-write transition followed by
+ * a render-target transition. Neither operation reads a buffer. Reject
+ * anything else before the overwrite, even a transition deferred by vkd3d. */
+static void cp_view_before_barrier(struct d3d12_command_list *list, UINT n, const D3D12_RESOURCE_BARRIER *b)
+{
+    struct cp_view_record *v = &list->cmd.view_versions;
+    if (list->cmd.cp_view_started || !d3d12_device_uses_view_versions(list->device))
+        return;
+    /* Retain the null-predecessor activation and the matching texture
+     * transition verbatim. Require independent memory before using the proof. */
+    if (n == 2 && b[0].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING && !b[0].Flags && !b[0].Aliasing.pResourceBefore &&
+        b[1].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+        b[0].Aliasing.pResourceAfter == b[1].Transition.pResource)
+    {
+        b++;
+        n--;
+    }
+    if (v->texture_steps < 2 && n == 1 && b->Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && !b->Flags &&
+        b->Transition.StateBefore == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE &&
+        b->Transition.StateAfter ==
+            (v->texture_steps ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_DEPTH_WRITE) &&
+        b->Transition.pResource && d3d12_resource_is_texture(impl_from_ID3D12Resource(b->Transition.pResource)))
+    {
+        struct d3d12_resource *tex = impl_from_ID3D12Resource(b->Transition.pResource);
+        v->textures[v->texture_steps] = tex;
+        v->tex_mem[v->texture_steps] = (uintptr_t)tex->mem.device_allocation.vk_memory;
+        ++v->texture_steps;
+        return;
+    }
+    list->cmd.cp_view_started = true;
+}
+
+/* Cyberpunk reflection dispatches and the independent half-width draw. State zero means unarmed or vetoed.
+ * Stages 1..3 dispatch, 4 activation, 5..7 upload, 8 draw, 9 join, 10 ready. */
+static void cp_reflection_stop(struct cp_reflection_record *h)
+{
+    if (h->stage && h->stage < 10)
+    {
+        h->stage = 0;
+    }
+}
+
+static bool cp_reflection_safe(struct d3d12_command_list *l)
+{
+#ifdef VKD3D_ENABLE_PROFILING
+    if (l->timestamp_profiler.active_timestamp_state)
+        return false;
+#endif
+    return !l->predication.va && !l->active_queries_count && !l->is_inside_render_pass && !l->wbi_batch.batch_len &&
+           d3d12_command_list_allows_new_sequence(l);
+}
+
+/* The slot masks below assume the exact register spaces, ranges, offsets
+ * and visibility of these serialized root signatures. Check the full root
+ * payload hash on both sides. Layout compatibility alone permits remapping
+ * registers without changing the descriptor set layout. */
+static bool cp_reflection_signature(const struct d3d12_root_signature *bound,
+        const struct d3d12_root_signature *pipeline, unsigned int k)
+{
+    const uint64_t expected = k == 3 ? UINT64_C(0x21fab6429b53f9e6) : UINT64_C(0xe65c856cf2855673);
+
+    return bound && pipeline && bound->pso_compatibility_hash == expected &&
+            pipeline->pso_compatibility_hash == expected;
+}
+
+static bool cp_reflection_tables(struct d3d12_command_list *l, unsigned k)
+{
+    struct cp_reflection_record *h = &l->cmd.reflections;
+    const struct vkd3d_pipeline_bindings *b = k == 3 ? &l->graphics_bindings : &l->compute_bindings;
+    const struct d3d12_root_signature *rs = b->root_signature;
+    uint64_t mask;
+    unsigned found = 0;
+    if (!l->state || !cp_reflection_signature(rs, l->state->root_signature, k) ||
+        rs->root_descriptor_raw_va_mask || rs->root_descriptor_push_mask || rs->hoist_info.num_desc ||
+        !h->heap || l->descriptor_heap.buffers.resource.heap != h->heap || !h->views ||
+        h->views != l->cbv_srv_uav_descriptors_view || !cp_reflection_safe(l))
+        return false;
+    mask = rs->descriptor_table_mask;
+    while (mask)
+    {
+        unsigned p = vkd3d_bitmask_iter64(&mask);
+        unsigned j = root_signature_get_descriptor_table(rs, p)->table_index;
+        if (k == 3)
+        {
+            if (j < 18 || j > 24)
+                continue;
+            j -= 18;
+        }
+        else if (j > 5)
+            continue;
+        h->table[k][j] = b->descriptor_tables[p];
+        found |= 1u << j;
+    }
+    return k == 3 ? (found & 0x75) == 0x75 : (found & 0x37) == 0x37;
+}
+
+static void cp_reflection_dispatch(struct d3d12_command_list *l, const D3D12_COMMAND_SIGNATURE_DESC *sig, unsigned n,
+                                   struct d3d12_resource *arg, UINT64 offset, ID3D12Resource *count)
+{
+    static const uint64_t low[3] = {UINT64_C(0x66f9b698ed2777df), UINT64_C(0x6588cd1d701fa656),
+                                    UINT64_C(0x5684fffde5ac0380)};
+    static const uint64_t hash[3] = {UINT64_C(0xabddc9898e331cfc), UINT64_C(0x9151a64f2191e318),
+                                     UINT64_C(0x5684fffde5ac0380)};
+    struct cp_reflection_record *h = &l->cmd.reflections;
+    unsigned k = h->stage - 1;
+    uint64_t cs = l->state && d3d12_pipeline_state_is_compute(l->state) ? l->state->compute.code.meta.hash : 0;
+    if (k >= 3 || cs != (h->a[0]->desc.Width == 9120 ? low[k] : hash[k]))
+        cp_reflection_stop(h);
+    else if (n != 1 || count || arg != h->a[5] || offset != sizeof(D3D12_DISPATCH_ARGUMENTS) * k ||
+             sig->NumArgumentDescs != 1 || sig->pArgumentDescs[0].Type != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ||
+             sig->ByteStride != sizeof(D3D12_DISPATCH_ARGUMENTS) || !cp_reflection_tables(l, k))
+        cp_reflection_stop(h);
+    else
+        ++h->stage;
+}
+
+static struct d3d12_resource *cp_reflection_t(const D3D12_RESOURCE_BARRIER *b, unsigned from, unsigned to)
+{
+    return b->Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && !b->Flags && b->Transition.StateBefore == from &&
+                   b->Transition.StateAfter == to &&
+                   b->Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+               ? impl_from_ID3D12Resource(b->Transition.pResource)
+               : NULL;
+}
+
+static void cp_reflection_batch(struct d3d12_command_list *l, UINT n, const D3D12_RESOURCE_BARRIER *b)
+{
+    struct cp_reflection_record *h = &l->cmd.reflections;
+    unsigned j;
+    if (!cp_reflection_safe(l))
+    {
+        cp_reflection_stop(h);
+        return;
+    }
+    switch (h->stage)
+    {
+        case 4:
+            if (n != 5 || l->cmd.iteration_count != 2)
+                break;
+            for (j = 0; j < 3; j++)
+                if (cp_reflection_t(b + j, 0xc0, 0x40) != h->a[2 - j])
+                    break;
+            if (j != 3 || b[3].Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING || b[3].Flags ||
+                b[3].Aliasing.pResourceBefore || !(h->half = cp_reflection_t(b + 4, 0x40, 4)) ||
+                impl_from_ID3D12Resource(b[3].Aliasing.pResourceAfter) != h->half ||
+                !d3d12_resource_is_texture(h->half))
+                break;
+            d3d12_command_list_begin_new_sequence(l, false);
+            if (l->cmd.iteration_count != 3)
+                break;
+            h->stage = 5;
+            return;
+        case 5:
+            if (n != 1 || !(h->constants = cp_reflection_t(b, 1, 0x400)))
+                break;
+            h->stage = 6;
+            return;
+        case 7:
+            if (n != 5 || cp_reflection_t(b, 0x400, 1) != h->constants)
+                break;
+            for (j = 0; j < 4; j++)
+                if (!(h->inputs[j] = cp_reflection_t(b + j + 1, j == 3 ? 4 : 8, 0xc0)))
+                    break;
+            if (j != 4)
+                break;
+            h->stage = 8;
+            return;
+        case 9:
+            if (n != 2 || !cp_reflection_t(b, 0xc0, 4) || cp_reflection_t(b + 1, 4, 0xc0) != h->half ||
+                l->cmd.iteration_count != 3)
+                break;
+            d3d12_command_list_end_current_render_pass(l, false);
+            if (!cp_reflection_safe(l) || l->cmd.iteration_count != 3)
+                break;
+            d3d12_command_list_begin_new_sequence(l, false);
+            if (l->cmd.iteration_count != 4)
+                break;
+            h->stage = 10;
+            return;
+    }
+    cp_reflection_stop(h);
+}
+
+static void cp_reflection_half(struct d3d12_command_list *l, unsigned vertices, unsigned instances)
+{
+    struct cp_reflection_record *h = &l->cmd.reflections;
+    unsigned i;
+    if (h->stage != 8 || !l->cmd.view_versions.hdr || l->cmd.view_versions.invalid || l->cmd.view_versions.draws != 1 ||
+        vertices != 3 || instances != 1 || !l->rtvs[0].view || l->rtvs[0].resource != h->half || l->dsv.view ||
+        !cp_reflection_tables(l, 3))
+    {
+        cp_reflection_stop(h);
+        return;
+    }
+    for (i = 1; i < 8; i++)
+        if (l->rtvs[i].view)
+        {
+            cp_reflection_stop(h);
+            return;
+        }
+    h->stage = 9;
+}
+
+/* Prove non-intersection in allocation space for images and transitions.
+ * Buffer descriptors use the heap's global VkBuffer VA. Committed and
+ * DENY_BUFFERS image allocations cannot be addressed by D3D buffer views. */
+static bool cp_reflection_range(uint64_t x, uint64_t n, uint64_t y, uint64_t m)
+{
+    return n && m && (x < y ? y - x >= n : x - y >= m);
+}
+
+static bool cp_reflection_valid(const struct d3d12_resource *r)
+{
+    return r && r->mem.device_allocation.vk_memory && r->mem.resource.size &&
+           !(r->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY);
+}
+
+static bool cp_reflection_separate(const struct d3d12_resource *x, const struct d3d12_resource *y)
+{
+    return cp_reflection_valid(x) && cp_reflection_valid(y) &&
+           (x->mem.device_allocation.vk_memory != y->mem.device_allocation.vk_memory ||
+            cp_reflection_range(x->mem.offset, x->mem.resource.size, y->mem.offset, y->mem.resource.size));
+}
+
+static bool cp_reflection_buffer(const struct d3d12_resource *x, uint64_t va, uint64_t bytes)
+{
+    if (!cp_reflection_valid(x) || !va || !bytes)
+        return false;
+    if (d3d12_resource_is_buffer(x))
+        return x->res.va && cp_reflection_range(x->res.va, x->desc.Width, va, bytes);
+    if (!x->heap || (x->heap_flags & D3D12_HEAP_FLAG_DENY_BUFFERS))
+        return true;
+    return x->heap->allocation.resource.va && cp_reflection_range(x->mem.resource.va, x->mem.resource.size, va, bytes);
+}
+
+static const struct vkd3d_descriptor_metadata_view *cp_reflection_slot(const struct cp_reflection_record *h, unsigned k,
+                                                                       unsigned slot)
+{
+    uint64_t i = (uint64_t)h->table[k][slot / 16] + slot % 16;
+    if (i >= VKD3D_MIN_VIEW_DESCRIPTOR_COUNT)
+        return NULL;
+    return h->views + i;
+}
+
+static struct d3d12_resource *cp_reflection_image(const struct cp_reflection_record *h, unsigned k, unsigned slot)
+{
+    const struct vkd3d_descriptor_metadata_view *m = cp_reflection_slot(h, k, slot);
+    if (!m ||
+        (m->info.flags & (VKD3D_DESCRIPTOR_FLAG_IMAGE_VIEW | VKD3D_DESCRIPTOR_FLAG_NON_NULL)) !=
+            (VKD3D_DESCRIPTOR_FLAG_IMAGE_VIEW | VKD3D_DESCRIPTOR_FLAG_NON_NULL) ||
+        !m->info.image.view || m->info.image.view->type != VKD3D_VIEW_TYPE_IMAGE)
+        return NULL;
+    return m->info.image.view->cp_reflection_resource;
+}
+
+static bool cp_reflection_reads(const struct cp_reflection_record *h, unsigned k, const uint8_t *images, unsigned ni,
+                                const uint8_t *buffers, unsigned nb, struct d3d12_resource **writes, unsigned nw)
+{
+    unsigned i, j;
+    for (i = 0; i < ni; i++)
+    {
+        struct d3d12_resource *r = cp_reflection_image(h, k, images[i]);
+        for (j = 0; j < nw; j++)
+            if (!cp_reflection_separate(r, writes[j]))
+                return false;
+    }
+    for (i = 0; i < nb; i++)
+    {
+        const struct vkd3d_descriptor_metadata_view *m = cp_reflection_slot(h, k, buffers[i]);
+        if (!m || (m->info.flags & (VKD3D_DESCRIPTOR_FLAG_IMAGE_VIEW | VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE |
+                                    VKD3D_DESCRIPTOR_FLAG_NON_NULL)) !=
+                      (VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE | VKD3D_DESCRIPTOR_FLAG_NON_NULL))
+            return false;
+        for (j = 0; j < nw; j++)
+            if (!cp_reflection_buffer(writes[j], m->info.buffer.va, m->info.buffer.range))
+                return false;
+    }
+    return true;
+}
+
+static bool cp_reflection_prove(struct d3d12_command_list *l)
+{
+    /* High nibble is table number (relative to 18 for graphics).
+     * Third dispatch only reads two constants and a list and writes UAV 1. */
+    static const uint8_t bi[] = {0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x4d};
+    static const uint8_t bb[] = {0x00, 0x06, 0x20, 0x0c, 0x14};
+    /* The half-width vertex shader reads no descriptors. Its fragment
+     * shader reads only tables 18 through 24. */
+    static const uint8_t ci[] = {0x50, 0x52, 0x55, 0x56, 0x57};
+    static const uint8_t cb[] = {0x00, 0x01, 0x21, 0x44, 0x61, 0x62, 0x63, 0x64};
+    struct cp_reflection_record *h = &l->cmd.reflections;
+    struct d3d12_resource *c[] = {h->half, h->constants, h->inputs[0], h->inputs[1], h->inputs[2], h->inputs[3]};
+    unsigned i, j;
+    if (l->cmd.view_versions.heap != h->heap || h->heap->desc.NumDescriptors != VKD3D_MIN_VIEW_DESCRIPTOR_COUNT)
+        return false;
+    for (i = 0; i < 6; i++)
+        for (j = 0; j < 6; j++)
+            if (!cp_reflection_separate(h->a[i], c[j]))
+                return false;
+    for (i = 0; i < 3; i++)
+    {
+        if ((i != 2 && cp_reflection_image(h, i, 0x50) != h->a[3]) || cp_reflection_image(h, i, 0x51) != h->a[4])
+            return false;
+        if (!cp_reflection_reads(h, i, bi, i == 2 ? 0 : sizeof(bi), bb, i == 2 ? 3 : sizeof(bb), c, 6))
+            return false;
+    }
+    /* Check the actual replacement for r18+1 as well as the public CBV. */
+    for (i = 3; i < 5; i++)
+        if (!cp_reflection_buffer(h->a[i], l->cmd.view_versions.src, 864))
+            return false;
+    return cp_reflection_reads(h, 3, ci, sizeof(ci), cb, sizeof(cb), &h->a[3], 2);
+}
+
+static void cp_reflection_submit(struct d3d12_command_list *l, VkCommandBufferSubmitInfo *buf, uint32_t *cost)
+{
+    VkCommandBufferSubmitInfo tmp;
+    unsigned j;
+    uint32_t t;
+    if (l->cmd.suspend_resume.resume.vk_fixup_cmd_buffer || l->cmd.suspend_resume.suspend.vk_fixup_cmd_buffer)
+        return;
+    for (j = 0; j < 4; j++)
+        if (buf[j].commandBuffer != l->cmd.iterations[j].vk_command_buffer || l->cmd.iterations[j].fallback ||
+            l->cmd.iterations[j].vk_post_indirect_barrier_commands)
+            return;
+    if (!cp_reflection_prove(l))
+        return;
+    tmp = buf[1];
+    buf[1] = buf[2];
+    buf[2] = tmp;
+    t = cost[1];
+    cost[1] = cost[2];
+    cost[2] = t;
+}
+
+static bool cp_view_classifier(UINT n, const D3D12_RESOURCE_BARRIER *b)
+{
+    uint32_t j;
+    uint64_t bytes = 0;
+    if (n != 6)
+        return false;
+    for (j = 0; j < n; j++)
+    {
+        struct d3d12_resource *r;
+        if (b[j].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+            !cp_view_transition(&b[j], b[j].Transition.pResource, j < 3 || j == 5 ? 8 : 4,
+                                j < 3    ? 0xc0
+                                : j == 5 ? 0x200
+                                         : 8))
+            return false;
+        r = impl_from_ID3D12Resource(b[j].Transition.pResource);
+        if (!r)
+            return false;
+        if (!j)
+            bytes = r->desc.Width;
+        if (j < 3 || j == 5)
+        {
+            if (!d3d12_resource_is_buffer(r) ||
+                r->desc.Width != (j == 5 ? 3 * sizeof(D3D12_DISPATCH_ARGUMENTS) : bytes))
+                return false;
+        }
+        else if (!d3d12_resource_is_texture(r))
+            return false;
+    }
+    if (bytes != 9120 && bytes != 16000)
+        return false;
+    return true;
+}
+
+/* The small shadow can release the constants beside an unrelated
+ * buffer activation. Leave both barriers where the game recorded them. */
+static bool cp_view_mixed_release(const struct cp_view_record *v, UINT n, const D3D12_RESOURCE_BARRIER *b)
+{
+    const struct d3d12_resource *r;
+    if (v->width != 2048 || v->layer || n != 2 || b[0].Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
+        b[0].Flags || b[0].Aliasing.pResourceBefore || !b[0].Aliasing.pResourceAfter ||
+        !cp_view_transition(&b[1], v->resource, 1, 0x400))
+        return false;
+    r = impl_from_ID3D12Resource(b[0].Aliasing.pResourceAfter);
+    return d3d12_resource_is_buffer(r) && cp_reflection_valid(r) && v->public_mem && v->upload_mem &&
+           (uintptr_t)r->mem.device_allocation.vk_memory != v->public_mem &&
+           (uintptr_t)r->mem.device_allocation.vk_memory != v->upload_mem &&
+           cp_reflection_buffer(r, v->dst, 1024) && cp_reflection_buffer(r, v->src, 864);
+}
+
+static void cp_view_barrier(struct d3d12_command_list *list, UINT n, const D3D12_RESOURCE_BARRIER *b)
+{
+    struct cp_view_record *v = &list->cmd.view_versions;
+    if (v->hdr && v->draws < 2)
+    {
+        /* A later write to the public buffer invalidates the upload.
+         * Only its initial copy-to-constant transition is expected. */
+        UINT i;
+        for (i = 0; i < n; ++i)
+        {
+            if ((b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+                 b[i].Transition.pResource == v->resource &&
+                 (v->draws || !cp_view_transition(&b[i], v->resource, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))) ||
+                (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING &&
+                 (!b[i].Aliasing.pResourceBefore || b[i].Aliasing.pResourceBefore == v->resource ||
+                  b[i].Aliasing.pResourceAfter == v->resource)))
+                v->invalid = true;
+        }
+    }
+    if (v->phase == 1 && !v->invalid && n == 1 && cp_view_transition(b, v->resource, 0x400, 1) &&
+        list->cmd.iteration_count == 2 && d3d12_command_list_allows_new_sequence(list))
+    {
+        d3d12_command_list_begin_new_sequence(list, false);
+        if (list->cmd.iteration_count == 3)
+            v->phase = 2;
+        else
+            v->invalid = true;
+    }
+    else if (v->phase == 2 && !v->invalid && v->draws && !v->released &&
+             ((n == 1 && cp_view_transition(b, v->resource, 1, 0x400)) || cp_view_mixed_release(v, n, b)))
+    {
+        v->mixed_release = n == 2;
+        v->released = true;
+        cp_view_enable(list, false);
+    }
+    else if (v->phase)
+    {
+        v->invalid = true;
+    }
+    else if (!v->cut && n == 6 && list->cmd.iteration_count == 1 && list->type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+             d3d12_device_uses_view_versions(list->device) && cp_reflection_safe(list) && cp_view_classifier(n, b) &&
+             d3d12_command_list_allows_new_sequence(list) && !list->is_inside_render_pass)
+    {
+        /* The six actual resource transitions stay in front of the three
+         * indirect consumers. Force the compute boundary only after the batch. */
+        d3d12_command_list_begin_new_sequence(list, false);
+        v->cut = list->cmd.iteration_count == 2;
+        if (v->cut && cp_reflection_safe(list))
+        {
+            unsigned j;
+            struct cp_reflection_record *h = &list->cmd.reflections;
+            for (j = 0; j < 6; j++)
+                h->a[j] = impl_from_ID3D12Resource(b[j].Transition.pResource);
+            h->stage = 1;
+            h->heap = list->descriptor_heap.buffers.resource.heap;
+            h->views = list->cbv_srv_uav_descriptors_view;
+        }
+    }
+}
+
+static void cp_view_copy(struct d3d12_command_list *l, struct d3d12_resource *dst, struct d3d12_resource *src,
+                         UINT64 off, UINT64 from, UINT64 bytes)
+{
+    struct cp_view_record *v = &l->cmd.view_versions;
+    bool first = !v->cut && l->cmd.iteration_count == 1 && l->cmd.estimated_cost == VKD3D_COMMAND_COST_LOW;
+    if (!d3d12_device_uses_view_versions(l->device))
+        return;
+    if (!l->cmd.cp_view_started && (v->texture_steps == 0 || v->texture_steps == 2) &&
+        l->type == D3D12_COMMAND_LIST_TYPE_DIRECT && !off && bytes == 864 &&
+        (!v->texture_steps ||
+         (v->tex_mem[0] && v->tex_mem[1] && dst->mem.device_allocation.vk_memory &&
+          src->mem.device_allocation.vk_memory && v->tex_mem[0] != (uintptr_t)dst->mem.device_allocation.vk_memory &&
+          v->tex_mem[1] != (uintptr_t)dst->mem.device_allocation.vk_memory &&
+          v->tex_mem[0] != (uintptr_t)src->mem.device_allocation.vk_memory &&
+          v->tex_mem[1] != (uintptr_t)src->mem.device_allocation.vk_memory)) &&
+        dst->desc.Width == 1024 && dst->heap_properties.Type == D3D12_HEAP_TYPE_DEFAULT &&
+        src->heap_properties.Type == D3D12_HEAP_TYPE_UPLOAD && !src->desc.Flags && !dst->desc.Flags && src->res.va &&
+        dst->res.va && src->desc.Width >= bytes && from <= src->desc.Width - bytes &&
+        (src->res.va + from + bytes <= dst->res.va || dst->res.va + 1024 <= src->res.va + from))
+    {
+        v->overwritten = (ID3D12Resource *)&dst->ID3D12Resource_iface;
+        v->overwrite_dst = dst->res.va;
+    }
+    l->cmd.cp_view_started = true;
+    if (v->phase)
+    {
+        v->invalid = true;
+        cp_view_enable(l, false);
+        return;
+    }
+    if (v->hdr)
+    {
+        v->hdr_done = !v->invalid && v->draws == 2;
+        v->hdr = false;
+        cp_view_enable(l, false);
+        return;
+    }
+    /* A shadow reads the upload through a private Vulkan uniform descriptor.
+     * The application's CBV stays on the public, D3D12-aligned destination.
+     * Preserve the stricter alignment for the separate HDR path. */
+    if ((!first && !v->cut) || v->page || v->hdr_done || bytes != 864 || off || dst->desc.Width != 1024 ||
+        l->type != D3D12_COMMAND_LIST_TYPE_DIRECT || src->heap_properties.Type != D3D12_HEAP_TYPE_UPLOAD ||
+        dst->heap_properties.Type != D3D12_HEAP_TYPE_DEFAULT || src->desc.Flags || dst->desc.Flags || !src->res.va ||
+        !dst->res.va || src->desc.Width < 1024 || from > src->desc.Width - 1024 ||
+        ((src->res.va + from) & ((first ? l->device->device_info.properties2.properties.limits.minUniformBufferOffsetAlignment
+                                        : D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) - 1)) ||
+        !d3d12_device_uses_descriptor_buffers(l->device) || d3d12_device_use_embedded_mutable_descriptors(l->device))
+        return;
+    /* Preserve every pre-copy command, including start timestamps. Only
+     * the isolated middle sequence can be elided at submission. */
+    if (first)
+    {
+        if (!cp_reflection_safe(l) || (l->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE))
+            return;
+        d3d12_command_list_begin_new_sequence(l, false);
+        if (l->cmd.iteration_count != 2)
+            return;
+        l->cmd.estimated_cost = VKD3D_COMMAND_COST_LOW;
+    }
+    v->resource = (ID3D12Resource *)&dst->ID3D12Resource_iface;
+    v->dst = dst->res.va;
+    v->public_mem = (uintptr_t)dst->mem.device_allocation.vk_memory;
+    v->upload_mem = (uintptr_t)src->mem.device_allocation.vk_memory;
+    v->src = src->res.va + from;
+    v->phase = first ? 1 : 0;
+    v->hdr = !first;
+    v->invalid = false;
+}
+
+/* Only look through a single direct depth transition/clear list.
+ * cp_view_started rules out consumers, a second transition, and any
+ * operation outside the prefix recorder. The clear still executes. */
+static bool cp_view_depth_only(const struct cp_view_record *v, const struct d3d12_command_list *middle)
+{
+    const struct cp_view_record *m = &middle->cmd.view_versions;
+    return middle->type == D3D12_COMMAND_LIST_TYPE_DIRECT && !middle->cmd.cp_view_started &&
+           m->texture_steps == 1 && m->tex_mem[0] && m->tex_mem[0] != v->public_mem &&
+           m->tex_mem[0] != v->upload_mem && middle->cmd.iteration_count == 1;
+}
+
+static bool cp_view_alias(const struct cp_view_record *v, uint32_t slot)
+{
+    const struct vkd3d_descriptor_metadata_view *m = &v->views[slot];
+    return (m->info.flags & VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE) &&
+           !cp_reflection_range(v->dst, 1024, m->info.buffer.va, m->info.buffer.range);
+}
+
+/* These shaders were screened for loads confined to the copied 54 vectors.
+ * Descriptor contents are final only at ExecuteCommandLists. Copy the small
+ * CBV tables then, without touching the application's descriptors. */
+static bool cp_view_publish(struct d3d12_command_list *l, struct d3d12_command_list *next, bool *published)
+{
+    struct cp_view_record *v = &l->cmd.view_versions;
+    struct cp_view_record *other = next ? &next->cmd.view_versions : NULL;
+    struct d3d12_device *device = l->device;
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkDescriptorAddressInfoEXT address = {VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT};
+    VkDescriptorGetInfoEXT info = {VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
+    unsigned int i, matches = 0;
+    uint8_t *bank;
+    /* An exact public rewrite kills the preceding version even when
+     * the next draw cannot itself use a private descriptor. Require a
+     * bare prefix between cascades, including after a separate clear. */
+    bool rewrite = other && v->resource && other->overwritten == v->resource && other->overwrite_dst == v->dst;
+    bool terminal = rewrite && (other->texture_steps == 0 || other->texture_steps == 2) &&
+                    (!other->phase || other->invalid) &&
+                    ((v->width == 4096 && v->layer == 3) || (v->width == 2048 && v->layer == 2));
+    bool adjacent = rewrite && !other->texture_steps &&
+                    ((v->width == 4096 && v->layer < 3) || v->mixed_release);
+    bool shadow, hdr;
+    /* Always populate recorded private slots, including on fallback. */
+    if (!v->count)
+        return false;
+    /* The mutable raw set has a 32-byte storage buffer stride even
+     * though a uniform descriptor only occupies the first 16 bytes. */
+    bank = v->heap->sets[1].mapped_set;
+    shadow = !v->invalid && v->phase == 2 && v->released && v->draws && l->cmd.iteration_count == 3 &&
+             !l->cmd.iterations[1].vk_post_indirect_barrier_commands &&
+             !l->cmd.suspend_resume.resume.vk_fixup_cmd_buffer &&
+             (terminal || adjacent || (!v->mixed_release && rewrite && other->phase == 2 &&
+                           other->dst == v->dst && other->resource == v->resource &&
+                           other->draws && other->width == v->width && other->layer == v->layer + 1 &&
+                           other->src != v->src && !other->invalid && other->released));
+    hdr = v->hdr_done || (v->hdr && !v->invalid && v->draws == 2);
+    for (i = 0; i < v->count; ++i)
+    {
+        uint32_t start = v->start[i], index = cp_view_private_slot(v, i);
+        uint8_t *p = bank + 32u * index;
+        uint64_t va;
+        uint32_t len;
+        memcpy(p, bank + 32u * start, 4 * 32);
+        if (shadow && (cp_view_alias(v, start) || cp_view_alias(v, start + 2) || cp_view_alias(v, start + 3)))
+            shadow = false;
+        va = v->views[start + 1].info.buffer.va;
+        len = v->views[start + 1].info.buffer.range;
+        if ((v->views[start + 1].info.flags &
+             (VKD3D_DESCRIPTOR_FLAG_NON_NULL | VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE)) !=
+            (VKD3D_DESCRIPTOR_FLAG_NON_NULL | VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE))
+        {
+            if (v->primary[i])
+                shadow = hdr = false;
+            continue;
+        }
+        if (va == v->dst && len == 1024)
+            matches++;
+        else if (v->primary[i] || cp_view_alias(v, start + 1))
+            shadow = hdr = false;
+    }
+    for (i = 0; shadow && i < v->page->slot_count; ++i)
+        if (cp_view_alias(v, v->page->slots[i]))
+            return false;
+    if (!matches || !v->must || !(shadow || hdr))
+        return false;
+    address.address = v->src;
+    address.range = 864;
+    address.format = VK_FORMAT_UNDEFINED;
+    info.type = vkd3d_bindless_state_get_cbv_descriptor_type(&device->bindless_state);
+    info.data.pUniformBuffer = &address;
+    for (i = 0; i < v->count; ++i)
+    {
+        uint8_t *slot = bank + 32u * (cp_view_private_slot(v, i) + 1);
+        const struct vkd3d_descriptor_metadata_view *view = &v->views[v->start[i] + 1];
+        if ((view->info.flags & VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE) && view->info.buffer.va == v->dst)
+            VK_CALL(vkGetDescriptorEXT(
+                device->vk_device, &info,
+                device->device_info.descriptor_buffer_properties.robustUniformBufferDescriptorSize, slot));
+    }
+    *published = hdr;
+    return shadow;
+}
+
 static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_command_list *list,
         struct vkd3d_pipeline_bindings *bindings, VkPipelineLayout layout, VkShaderStageFlags push_stages)
 {
@@ -7963,7 +8905,8 @@ static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_comm
     {
         root_parameter_index = vkd3d_bitmask_iter64(&descriptor_table_mask);
         table = root_signature_get_descriptor_table(root_signature, root_parameter_index);
-        table_offsets[table->table_index] = bindings->descriptor_tables[root_parameter_index];
+        table_offsets[table->table_index] =
+            cp_view_table(list, bindings, table, bindings->descriptor_tables[root_parameter_index]);
 
 #ifdef VKD3D_ENABLE_BREADCRUMBS
         if (root_signature->descriptor_table_mask_sampler & (1ull << root_parameter_index))
@@ -8296,7 +9239,7 @@ static void d3d12_command_list_fetch_root_parameter_uniform_block_data(struct d3
         root_parameter_index = vkd3d_bitmask_iter64(&descriptor_table_mask);
         table = root_signature_get_descriptor_table(root_signature, root_parameter_index);
         dst_data->root_constants[first_table_offset + table->table_index] =
-                bindings->descriptor_tables[root_parameter_index];
+            cp_view_table(list, bindings, table, bindings->descriptor_tables[root_parameter_index]);
     }
 }
 
@@ -9489,6 +10432,14 @@ static bool d3d12_command_list_emit_predicated_command(struct d3d12_command_list
     return true;
 }
 
+static void cp_view_other(struct d3d12_command_list *list)
+{
+    cp_reflection_stop(&list->cmd.reflections);
+    list->cmd.cp_view_started = true;
+    if (list->cmd.view_versions.phase || (list->cmd.view_versions.hdr && list->cmd.view_versions.draws < 2))
+        list->cmd.view_versions.invalid = true;
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_list_iface *iface,
         UINT vertex_count_per_instance, UINT instance_count, UINT start_vertex_location,
         UINT start_instance_location)
@@ -9497,6 +10448,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_lis
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     struct vkd3d_scratch_allocation scratch;
 
+    list->cmd.cp_view_started = true;
+    if (list->cmd.view_versions.phase || list->cmd.view_versions.hdr)
+        cp_view_draw(list, false);
+    if (list->cmd.reflections.stage && list->cmd.reflections.stage < 10)
+        cp_reflection_half(list, vertex_count_per_instance, instance_count);
     TRACE("iface %p, vertex_count_per_instance %u, instance_count %u, "
             "start_vertex_location %u, start_instance_location %u.\n",
             iface, vertex_count_per_instance, instance_count,
@@ -9566,6 +10522,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     struct vkd3d_scratch_allocation scratch;
 
+    list->cmd.cp_view_started = true;
+    if (list->cmd.view_versions.phase || list->cmd.view_versions.hdr)
+        cp_view_draw(list, true);
+    cp_reflection_stop(&list->cmd.reflections);
     TRACE("iface %p, index_count_per_instance %u, instance_count %u, start_vertex_location %u, "
             "base_vertex_location %d, start_instance_location %u.\n",
             iface, index_count_per_instance, instance_count, start_vertex_location,
@@ -9741,6 +10701,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
     struct vkd3d_scratch_allocation scratch;
     const VkPhysicalDeviceLimits *limits;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
 
     d3d12_command_list_check_render_pass_validation(list, "Dispatch called within a render pass.\n", true);
@@ -9830,6 +10791,15 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_
     src_resource = impl_from_ID3D12Resource(src);
     assert(d3d12_resource_is_buffer(src_resource));
 
+    cp_view_copy(list, dst_resource, src_resource, dst_offset, src_offset, byte_count);
+    if (list->cmd.reflections.stage && list->cmd.reflections.stage < 10)
+    {
+        if (list->cmd.reflections.stage == 6 && list->cmd.view_versions.hdr &&
+            list->cmd.reflections.constants == dst_resource)
+            list->cmd.reflections.stage = 7;
+        else
+            cp_reflection_stop(&list->cmd.reflections);
+    }
     d3d12_command_list_track_resource_usage(list, dst_resource, true);
     d3d12_command_list_track_resource_usage(list, src_resource, true);
     if (is_cpu_accessible_heap(&dst_resource->heap_properties))
@@ -10999,7 +11969,7 @@ static void d3d12_command_list_check_and_resolve_pending_transfer_image_write(st
 {
     if (d3d12_command_list_check_pending_transfer_image_write(list, vk_image, subresource_index, offset, extent))
     {
-        d3d12_command_list_debug_mark_label(list, "Transfer WAW (image)", 0.8f, 1.0f, 0.8f, 1.0f);
+        d3d12_command_list_debug_mark_label(list, "Transfer WAW/RAW (image)", 0.8f, 1.0f, 0.8f, 1.0f);
         d3d12_command_list_merge_copy_tracking(list, barriers);
     }
 }
@@ -11062,17 +12032,20 @@ static void d3d12_command_list_before_copy_texture_region(struct d3d12_command_l
                 dst_resource->res.vk_image, info->dst.SubresourceIndex,
                 info->copy.image.dstOffset, info->copy.image.extent);
 
-        /* If we did COPY_DEST -> RESOURCE barrier and elided it,
-         * it's possible the game might have relied on COPY_SOURCE being valid to use anyway.
-         * In most cases, it would "just work", but if we skip the barrier entirely, bad things happen
-         * in multiple games sharing the War Thunder engine.
-         * If we're in this limbo state, check hazards for source images as well to catch it. */
-        if (list->transfer_batch.read_after_write_hazard_stages)
-        {
-            d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, batch,
-                    src_resource->res.vk_image, info->src.SubresourceIndex,
-                    info->copy.image.srcOffset, info->copy.image.extent);
-        }
+        /* Apps may read a copy destination as COPY_SOURCE without a COPY_DEST -> COPY_SOURCE barrier,
+         * e.g. after an elided COPY_DEST -> RESOURCE barrier (War Thunder engine), or through COMMON promotion.
+         * Vulkan does not order the two copies, so resolve RAW hazards on the source too.
+         * Transfer barriers drop the tracking, so this only triggers when such a barrier is missing. */
+        d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, batch,
+                src_resource->res.vk_image, info->src.SubresourceIndex,
+                info->copy.image.srcOffset, info->copy.image.extent);
+    }
+    else if (info->batch_type == VKD3D_BATCH_TYPE_COPY_IMAGE_TO_BUFFER)
+    {
+        /* RAW hazard on the source, see above. */
+        d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, batch,
+                src_resource->res.vk_image, info->src.SubresourceIndex,
+                info->copy.buffer_image.imageOffset, info->copy.buffer_image.imageExtent);
     }
 
     if (info->batch_type == VKD3D_BATCH_TYPE_COPY_IMAGE_TO_BUFFER)
@@ -11567,6 +12540,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
     bool alias;
     size_t i;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, dst %p, dst_x %u, dst_y %u, dst_z %u, src %p, src_box %p.\n",
             iface, dst, dst_x, dst_y, dst_z, src, src_box);
 
@@ -11636,8 +12610,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
                                 other_info->copy.image.dstOffset,
                                 other_info->copy.image.extent);
 
-                    /* See rationale in d3d12_command_list_before_copy_texture_region. */
-                    if (!alias && list->transfer_batch.read_after_write_hazard_stages)
+                    /* RAW hazard, see d3d12_command_list_before_copy_texture_region. */
+                    if (!alias)
                     {
                         alias = vk_image_copy_subresource_overlaps(
                                     copy_info.src.pResource, &copy_info.copy.image.srcSubresource,
@@ -11696,6 +12670,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
     unsigned int plane_count;
     unsigned int i, j;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, dst_resource %p, src_resource %p.\n", iface, dst, src);
 
     d3d12_command_list_check_render_pass_validation(list, "CopyResource called within a render pass.\n", true);
@@ -11823,12 +12798,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
                     d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &barriers,
                             dst_resource->res.vk_image, UINT32_MAX, offset, extent);
 
-                    /* See rationale in d3d12_command_list_before_copy_texture_region. */
-                    if (list->transfer_batch.read_after_write_hazard_stages)
-                    {
-                        d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &barriers,
-                                src_resource->res.vk_image, UINT32_MAX, offset, extent);
-                    }
+                    /* RAW hazard, see d3d12_command_list_before_copy_texture_region. */
+                    d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &barriers,
+                            src_resource->res.vk_image, UINT32_MAX, offset, extent);
                 }
 
                 d3d12_command_list_copy_image_transition_images(list, &barriers, dst_resource, dst_resource->format,
@@ -11840,11 +12812,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
                         src_resource, src_resource->format, &vk_image_copy, false,
                         VK_PIPELINE_STAGE_2_COPY_BIT, 0);
 
-                if (barriers.image_barrier_count || barriers.vk_memory_barrier.srcStageMask ||
-                        barriers.vk_memory_barrier.dstStageMask)
-                {
+                if (barriers.image_barrier_count || barriers.memory_barrier_count)
                     has_barriers = true;
-                }
 
                 d3d12_command_list_barrier_batch_end(list, &barriers);
             }
@@ -12045,10 +13014,10 @@ static void d3d12_command_list_end_transfer_batch(struct d3d12_command_list *lis
                 /* Should not happen unless there are special copy fallbacks.
                  * Either all resources should immediately flush the transfer if no barriers are needed,
                  * or all resources should have proper barriers. */
-                barriers.vk_memory_barrier.srcStageMask |= list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT;
-                barriers.vk_memory_barrier.dstStageMask |= list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT;
-                barriers.vk_memory_barrier.srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                barriers.vk_memory_barrier.dstAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                d3d12_command_list_barrier_batch_add_global_transition(list, &barriers,
+                        list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT,
+                        VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 d3d12_command_list_debug_mark_label(list, "Transfer WAW (lost tracking)", 0.8f, 1.0f, 0.8f, 1.0f);
                 d3d12_command_list_reset_transfer_waw_tracking(list);
             }
@@ -12189,6 +13158,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
     bool copy_to_buffer;
     unsigned int i;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, tiled_resource %p, region_coord %p, region_size %p, "
             "buffer %p, buffer_offset %#"PRIx64", flags %#x.\n",
             iface, tiled_resource, region_coord, region_size,
@@ -13194,6 +14164,7 @@ static void d3d12_command_list_resolve_subresource(struct d3d12_command_list *li
     enum vkd3d_resolve_image_path path;
     VkAccessFlags2 dst_outside_access;
     VkDependencyInfo dep_info;
+    unsigned int i;
 
     path = d3d12_command_list_select_resolve_path(list, dst_resource, src_resource, 1, resolve, format, mode);
 
@@ -13210,10 +14181,13 @@ static void d3d12_command_list_resolve_subresource(struct d3d12_command_list *li
     d3d12_command_list_barrier_batch_init(&batch);
     d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &batch,
             dst_resource->res.vk_image, dst_subresource_idx, resolve->dstOffset, resolve->extent);
-    if (batch.vk_memory_barrier.srcAccessMask != 0)
+    if (batch.memory_barrier_count)
     {
-        batch.vk_memory_barrier.srcStageMask |= VK_PIPELINE_STAGE_2_RESOLVE_BIT;
-        batch.vk_memory_barrier.dstStageMask |= VK_PIPELINE_STAGE_2_RESOLVE_BIT;
+        for (i = 0; i < batch.memory_barrier_count; i++)
+        {
+            batch.vk_memory_barriers[i].srcStageMask |= VK_PIPELINE_STAGE_2_RESOLVE_BIT;
+            batch.vk_memory_barriers[i].dstStageMask |= VK_PIPELINE_STAGE_2_RESOLVE_BIT;
+        }
         d3d12_command_list_barrier_batch_end(list, &batch);
     }
 
@@ -13286,6 +14260,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresource(d3d12_comman
     struct d3d12_resource *dst_resource, *src_resource;
     VkImageResolve2 vk_image_resolve;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, dst_resource %p, dst_sub_resource_idx %u, src_resource %p, src_sub_resource_idx %u, "
             "format %#x.\n", iface, dst, dst_sub_resource_idx, src, src_sub_resource_idx, format);
 
@@ -13965,9 +14940,7 @@ static void vk_image_memory_barrier_for_transition(
 static void d3d12_command_list_barrier_batch_init(struct d3d12_command_list_barrier_batch *batch)
 {
     batch->image_barrier_count = 0;
-
-    memset(&batch->vk_memory_barrier, 0, sizeof(batch->vk_memory_barrier));
-    batch->vk_memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    batch->memory_barrier_count = 0;
 }
 
 static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list,
@@ -13975,21 +14948,23 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkDependencyInfo dep_info;
+#ifdef VKD3D_ENABLE_DESCRIPTOR_QA
+    unsigned int i;
+#endif
 
     memset(&dep_info, 0, sizeof(dep_info));
     dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dep_info.imageMemoryBarrierCount = batch->image_barrier_count;
     dep_info.pImageMemoryBarriers = batch->vk_image_barriers;
-
-    if (batch->vk_memory_barrier.srcStageMask || batch->vk_memory_barrier.dstStageMask)
-    {
-        dep_info.memoryBarrierCount = 1;
-        dep_info.pMemoryBarriers = &batch->vk_memory_barrier;
+    dep_info.memoryBarrierCount = batch->memory_barrier_count;
+    dep_info.pMemoryBarriers = batch->vk_memory_barriers;
 
 #ifdef VKD3D_ENABLE_DESCRIPTOR_QA
+    for (i = 0; i < batch->memory_barrier_count; i++)
+    {
         /* Somewhat crude approximation. TODO: Refine as required. */
-        if ((batch->vk_memory_barrier.srcAccessMask & VK_ACCESS_2_SHADER_WRITE_BIT) ||
-                (batch->vk_memory_barrier.dstAccessMask &
+        if ((batch->vk_memory_barriers[i].srcAccessMask & VK_ACCESS_2_SHADER_WRITE_BIT) ||
+                (batch->vk_memory_barriers[i].dstAccessMask &
                         (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT)))
         {
             uint32_t cookie;
@@ -13997,9 +14972,10 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
                     list->device, list->cmd.vk_command_buffer);
             VKD3D_BREADCRUMB_AUX32(cookie);
             VKD3D_BREADCRUMB_COMMAND(SYNC_VAL_CLEAR);
+            break;
         }
-#endif
     }
+#endif
 
     if (dep_info.imageMemoryBarrierCount || dep_info.memoryBarrierCount)
     {
@@ -14007,12 +14983,8 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
 
         VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
 
-        batch->vk_memory_barrier.srcStageMask = 0;
-        batch->vk_memory_barrier.srcAccessMask = 0;
-        batch->vk_memory_barrier.dstStageMask = 0;
-        batch->vk_memory_barrier.dstAccessMask = 0;
-
         batch->image_barrier_count = 0;
+        batch->memory_barrier_count = 0;
     }
 }
 
@@ -14134,16 +15106,135 @@ static void d3d12_command_list_barrier_batch_add_layout_transition(
     batch->vk_image_barriers[batch->image_barrier_count++] = *image_barrier;
 }
 
+static VkAccessFlags2 vk_access_flags_strip_reads(VkAccessFlags2 access)
+{
+    /* Reads have nothing to make available, so they mean nothing in a source scope. */
+    return access & ~(VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+            VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+            VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_HOST_READ_BIT |
+            VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT | VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+            VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
+            VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT);
+}
+
+static uint32_t vk_stage_flags_get_pipelines(VkPipelineStageFlags2 stages)
+{
+    const VkPipelineStageFlags2 transfer_stages = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
+            VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    const VkPipelineStageFlags2 rtas_stages = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
+    const VkPipelineStageFlags2 graphics_stages = VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    uint32_t pipelines = 0;
+
+    if (stages & transfer_stages)
+        pipelines |= 1u << 0;
+    if (stages & rtas_stages)
+        pipelines |= 1u << 1;
+    if (stages & graphics_stages)
+        pipelines |= 1u << 2;
+    if (stages & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+        pipelines |= 1u << 3;
+    if (stages & VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR)
+        pipelines |= 1u << 4;
+
+    /* Indirect arguments, ALL_COMMANDS and anything we don't know are part of every pipeline. */
+    if (stages & ~(transfer_stages | rtas_stages | graphics_stages |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR))
+        pipelines = UINT32_MAX;
+
+    return pipelines;
+}
+
+static bool vk_stage_flags_may_chain(VkPipelineStageFlags2 dst_stages, VkPipelineStageFlags2 src_stages)
+{
+    /* Deactivating one resource and activating another one in the same call. */
+    if (!dst_stages && !src_stages)
+        return true;
+
+    /* Scopes include logically earlier or later stages, so don't bother telling the stages of a pipeline apart. */
+    return !!(vk_stage_flags_get_pipelines(dst_stages) & vk_stage_flags_get_pipelines(src_stages));
+}
+
 static void d3d12_command_list_barrier_batch_add_global_transition(
         struct d3d12_command_list *list,
         struct d3d12_command_list_barrier_batch *batch,
         VkPipelineStageFlags2 srcStageMask, VkAccessFlags2 srcAccessMask,
         VkPipelineStageFlags2 dstStageMask, VkAccessFlags2 dstAccessMask)
 {
-    batch->vk_memory_barrier.srcStageMask |= srcStageMask;
-    batch->vk_memory_barrier.srcAccessMask |= srcAccessMask;
-    batch->vk_memory_barrier.dstStageMask |= dstStageMask;
-    batch->vk_memory_barrier.dstAccessMask |= dstAccessMask;
+    VkMemoryBarrier2 *vk_barrier;
+    bool empty_src, full;
+    uint32_t i;
+
+    if (!srcStageMask && !dstStageMask)
+        return;
+
+    srcAccessMask = vk_access_flags_strip_reads(srcAccessMask);
+
+    /* srcStageMask grows below, so decide this up front. Once the batch is full, barriers are fused into
+     * the last one, which may hide the empty destination of an earlier barrier. A barrier with an empty source
+     * must then wait for everything. */
+    empty_src = !srcStageMask;
+    full = batch->memory_barrier_count == ARRAY_SIZE(batch->vk_memory_barriers);
+
+    /* Barriers in D3D12 behave as if they happen in order, but the barriers of one vkCmdPipelineBarrier2 are unordered.
+     * If this barrier continues an earlier one, it also has to wait for whatever the earlier one waits for. */
+    for (i = 0; i < batch->memory_barrier_count; i++)
+    {
+        if ((empty_src && (full || !batch->vk_memory_barriers[i].dstStageMask)) ||
+                vk_stage_flags_may_chain(batch->vk_memory_barriers[i].dstStageMask, srcStageMask))
+        {
+            srcStageMask |= batch->vk_memory_barriers[i].srcStageMask;
+            srcAccessMask |= batch->vk_memory_barriers[i].srcAccessMask;
+        }
+    }
+
+    for (i = 0; i < batch->memory_barrier_count; i++)
+    {
+        vk_barrier = &batch->vk_memory_barriers[i];
+
+        if (vk_barrier->dstStageMask == dstStageMask && vk_barrier->dstAccessMask == dstAccessMask)
+        {
+            vk_barrier->srcStageMask |= srcStageMask;
+            vk_barrier->srcAccessMask |= srcAccessMask;
+            return;
+        }
+
+        /* Keep empty destinations apart, so that a later barrier with an empty source can find them. */
+        if (vk_barrier->srcStageMask == srcStageMask && vk_barrier->srcAccessMask == srcAccessMask &&
+                vk_barrier->dstAccessMask == dstAccessMask && !vk_barrier->dstStageMask == !dstStageMask)
+        {
+            vk_barrier->dstStageMask |= dstStageMask;
+            return;
+        }
+    }
+
+    if (batch->memory_barrier_count == ARRAY_SIZE(batch->vk_memory_barriers))
+    {
+        vk_barrier = &batch->vk_memory_barriers[batch->memory_barrier_count - 1];
+        vk_barrier->srcStageMask |= srcStageMask;
+        vk_barrier->srcAccessMask |= srcAccessMask;
+        vk_barrier->dstStageMask |= dstStageMask;
+        vk_barrier->dstAccessMask |= dstAccessMask;
+        return;
+    }
+
+    vk_barrier = &batch->vk_memory_barriers[batch->memory_barrier_count++];
+    memset(vk_barrier, 0, sizeof(*vk_barrier));
+    vk_barrier->sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    vk_barrier->srcStageMask = srcStageMask;
+    vk_barrier->srcAccessMask = srcAccessMask;
+    vk_barrier->dstStageMask = dstStageMask;
+    vk_barrier->dstAccessMask = dstAccessMask;
 }
 
 static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *list,
@@ -14154,7 +15245,7 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
      * we should just resolve that while we're at it. */
     d3d12_command_list_barrier_batch_add_global_transition(list, batch,
             list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
     if (list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_COPY_BIT)
     {
@@ -14496,6 +15587,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
 {
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
     struct d3d12_command_list_barrier_batch batch;
+    VkMemoryBarrier2 vk_memory_barrier;
     bool have_split_barriers = false;
     unsigned int i, j;
 
@@ -14504,6 +15596,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
     /* Ignore enhanced barriers. They are much harder to reason about due to the transient nature of Vulkan-style
      * barriers. This is more or less just a workaround too for terribly written games,
      * so keep it as simple as it can be for now. */
+    if (list->cmd.reflections.stage && list->cmd.reflections.stage < 10)
+        cp_reflection_batch(list, barrier_count, barriers);
+    cp_view_before_barrier(list, barrier_count, barriers);
     if (d3d12_command_list_check_resource_barrier_trivial_copy_resource(list, barrier_count, barriers))
         return;
 
@@ -14725,20 +15820,43 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
 
                 assert(state_mask);
 
+                memset(&vk_memory_barrier, 0, sizeof(vk_memory_barrier));
                 vk_access_and_stage_flags_from_d3d12_resource_state(list, preserve_resource,
                         state_mask, list->vk_queue_flags,
-                        &batch.vk_memory_barrier.srcStageMask,
-                        &batch.vk_memory_barrier.srcAccessMask);
+                        &vk_memory_barrier.srcStageMask,
+                        &vk_memory_barrier.srcAccessMask);
 
                 vk_access_and_stage_flags_from_d3d12_resource_state(list, preserve_resource,
                         state_mask, list->vk_queue_flags,
-                        &batch.vk_memory_barrier.dstStageMask,
-                        &batch.vk_memory_barrier.dstAccessMask);
+                        &vk_memory_barrier.dstStageMask,
+                        &vk_memory_barrier.dstAccessMask);
 
                 /* FIXME: Emit a normal image barrier if preserve resource is not NULL?
                  * Don't need to add more dstStages since it's already done by the commands above anyway. */
-                d3d12_command_list_consume_clear_uav_global_barrier(&list->cmd.clear_uav, &batch.vk_memory_barrier, 0);
+                d3d12_command_list_consume_clear_uav_global_barrier(&list->cmd.clear_uav, &vk_memory_barrier, 0);
                 list->cmd.clear_uav.has_visible_clear_stage = false;
+
+                if (preserve_resource && !d3d12_resource_is_acceleration_structure(preserve_resource) &&
+                        (vk_memory_barrier.dstStageMask & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR))
+                {
+                    /* This is only here for scratch buffers. Shaders cannot access an RTAS through this resource,
+                     * so only builds need RTAS access made visible. Shaders still wait for earlier builds,
+                     * since the resource may have been their scratch buffer.
+                     * Builds read inputs as shader reads, but cannot perform shader writes. */
+                    d3d12_command_list_barrier_batch_add_global_transition(list, &batch,
+                            vk_memory_barrier.srcStageMask, vk_memory_barrier.srcAccessMask,
+                            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                            vk_memory_barrier.dstAccessMask & (VK_ACCESS_2_SHADER_READ_BIT |
+                                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR));
+                    vk_memory_barrier.dstStageMask &= ~VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                    vk_memory_barrier.dstAccessMask &= ~(VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+                }
+
+                d3d12_command_list_barrier_batch_add_global_transition(list, &batch,
+                        vk_memory_barrier.srcStageMask, vk_memory_barrier.srcAccessMask,
+                        vk_memory_barrier.dstStageMask, vk_memory_barrier.dstAccessMask);
 
                 d3d12_command_list_debug_mark_label(list, "UAV", 1.0f, 1.0f, 0.0f, 1.0f);
 
@@ -14794,13 +15912,18 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                         alias_dst_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
                     }
 
-                    batch.vk_memory_barrier.srcStageMask |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                    batch.vk_memory_barrier.srcAccessMask |= alias_src_access;
-                    batch.vk_memory_barrier.dstStageMask |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                    batch.vk_memory_barrier.dstAccessMask |= alias_dst_access;
+                    memset(&vk_memory_barrier, 0, sizeof(vk_memory_barrier));
+                    vk_memory_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    vk_memory_barrier.srcAccessMask = alias_src_access;
+                    vk_memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    vk_memory_barrier.dstAccessMask = alias_dst_access;
 
-                    d3d12_command_list_consume_clear_uav_global_barrier(&list->cmd.clear_uav, &batch.vk_memory_barrier, 0);
+                    d3d12_command_list_consume_clear_uav_global_barrier(&list->cmd.clear_uav, &vk_memory_barrier, 0);
                     list->cmd.clear_uav.has_visible_clear_stage = false;
+
+                    d3d12_command_list_barrier_batch_add_global_transition(list, &batch,
+                            vk_memory_barrier.srcStageMask, vk_memory_barrier.srcAccessMask,
+                            vk_memory_barrier.dstStageMask, vk_memory_barrier.dstAccessMask);
 
                     /* Update staging copies of aliased images before the current barrier batch gets submitted */
                     d3d12_command_list_flush_subresource_updates(list);
@@ -14821,6 +15944,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
 
     d3d12_command_list_barrier_batch_end(list, &batch);
 
+    cp_view_barrier(list, barrier_count, barriers);
     /* Vulkan doesn't support split barriers. */
     if (have_split_barriers)
         WARN("Issuing split barrier(s) on D3D12_RESOURCE_BARRIER_FLAG_END_ONLY.\n");
@@ -14835,6 +15959,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteBundle(d3d12_command_lis
 {
     struct d3d12_bundle *bundle;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, command_list %p.\n", iface, command_list);
 
     if (!(bundle = d3d12_bundle_from_iface(command_list)))
@@ -15660,6 +16785,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(d3d12_command_list
     const struct vkd3d_unique_resource *resource;
     unsigned int i;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, start_slot %u, view_count %u, views %p.\n", iface, start_slot, view_count, views);
 
     d3d12_command_list_flush_dgc_batch(list);
@@ -16179,6 +17305,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearDepthStencilView(d3d12_com
     const struct d3d12_rtv_desc *dsv_desc = d3d12_rtv_desc_from_cpu_handle(dsv);
     VkImageAspectFlags clear_aspects = 0;
 
+    if (list->cmd.view_versions.phase != 2 &&
+        (list->cmd.cp_view_started || list->cmd.view_versions.texture_steps <= 0 ||
+         list->cmd.view_versions.textures[0] != dsv_desc->resource))
+        cp_view_other(list);
     TRACE("iface %p, dsv %zx, flags %#x, depth %.8e, stencil 0x%02x, rect_count %u, rects %p.\n",
             iface, dsv.ptr, flags, depth, stencil, rect_count, rects);
 
@@ -16313,6 +17443,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearRenderTargetView(d3d12_com
     VkClearValue clear_value;
     int i;
 
+    if ((list->cmd.cp_view_started || list->cmd.view_versions.texture_steps <= 1 ||
+         list->cmd.view_versions.textures[1] != rtv_desc->resource))
+        cp_view_other(list);
     TRACE("iface %p, rtv %zx, color %p, rect_count %u, rects %p.\n",
             iface, rtv.ptr, color, rect_count, rects);
 
@@ -16460,6 +17593,7 @@ void d3d12_command_list_consume_clear_uav_barrier_batch(struct d3d12_command_lis
 {
     struct d3d12_command_list_clear_uav_tracking *clear_uav = &list->cmd.clear_uav;
     VkImageMemoryBarrier2 vk_image_barrier;
+    VkMemoryBarrier2 vk_memory_barrier;
     VkPipelineStageFlags2 shader_stages;
     unsigned int i;
 
@@ -16470,7 +17604,11 @@ void d3d12_command_list_consume_clear_uav_barrier_batch(struct d3d12_command_lis
 
     if (clear_uav->has_global_barrier)
     {
-        d3d12_command_list_consume_clear_uav_global_barrier(clear_uav, &batch->vk_memory_barrier, shader_stages);
+        memset(&vk_memory_barrier, 0, sizeof(vk_memory_barrier));
+        d3d12_command_list_consume_clear_uav_global_barrier(clear_uav, &vk_memory_barrier, shader_stages);
+        d3d12_command_list_barrier_batch_add_global_transition(list, batch,
+                vk_memory_barrier.srcStageMask, vk_memory_barrier.srcAccessMask,
+                vk_memory_barrier.dstStageMask, vk_memory_barrier.dstAccessMask);
     }
     else
     {
@@ -17508,6 +18646,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewUint(d3
     struct vkd3d_clear_uav_info args;
     VkClearColorValue color;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, gpu_handle %#"PRIx64", cpu_handle %zx, resource %p, values %p, rect_count %u, rects %p.\n",
             iface, gpu_handle.ptr, cpu_handle.ptr, resource, values, rect_count, rects);
 
@@ -17675,6 +18814,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewFloat(d
     struct vkd3d_clear_uav_info args;
     VkClearColorValue color;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, gpu_handle %#"PRIx64", cpu_handle %zx, resource %p, values %p, rect_count %u, rects %p.\n",
             iface, gpu_handle.ptr, cpu_handle.ptr, resource, values, rect_count, rects);
 
@@ -17826,6 +18966,14 @@ static void STDMETHODCALLTYPE d3d12_command_list_DiscardResource(d3d12_command_l
     D3D12_RECT full_rect;
     bool full_discard;
 
+    /* A discard of one of these two images cannot read the public
+     * constants. Preserve the discard and all its original transitions. */
+    if (list->cmd.reflections.stage == 5 && texture == list->cmd.reflections.half)
+        list->cmd.cp_view_started = true;
+    else if (list->cmd.cp_view_started || !list->cmd.view_versions.texture_steps ||
+             (texture != list->cmd.view_versions.textures[0] &&
+              (list->cmd.view_versions.texture_steps < 2 || texture != list->cmd.view_versions.textures[1])))
+        cp_view_other(list);
     TRACE("iface %p, resource %p, region %p.\n", iface, resource, region);
 
     d3d12_command_list_check_render_pass_validation(list, "DiscardResource called within a render pass.\n", true);
@@ -18174,6 +19322,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginQuery(d3d12_command_list_i
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkQueryControlFlags flags = d3d12_query_type_get_vk_flags(type);
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, heap %p, type %#x, index %u.\n", iface, heap, type, index);
 
     if (!d3d12_query_type_is_scoped(type))
@@ -18226,6 +19375,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_EndQuery(d3d12_command_list_ifa
     struct d3d12_query_heap *query_heap = impl_from_ID3D12QueryHeap(heap);
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
 
+    cp_reflection_stop(&list->cmd.reflections);
+    if (list->cmd.view_versions.phase == 1)
+    {
+        list->cmd.view_versions.invalid = true;
+    }
     TRACE("iface %p, heap %p, type %#x, index %u.\n", iface, heap, type, index);
 
     d3d12_command_list_flush_dgc_batch(list);
@@ -18337,6 +19491,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
     size_t stride = d3d12_query_heap_type_get_data_size(query_heap->desc.Type);
     struct vkd3d_query_resolve_entry entry;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, heap %p, type %#x, start_index %u, query_count %u, "
             "dst_buffer %p, aligned_dst_buffer_offset %#"PRIx64".\n",
             iface, heap, type, start_index, query_count,
@@ -18418,6 +19573,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
     VkMemoryBarrier2 vk_barrier;
     VkDependencyInfo dep_info;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, buffer %p, aligned_buffer_offset %#"PRIx64", operation %#x.\n",
             iface, buffer, aligned_buffer_offset, operation);
 
@@ -19314,6 +20470,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
     uint32_t unrolled_stride;
     unsigned int i;
 
+    list->cmd.cp_view_started = true;
+    if (list->cmd.reflections.stage && list->cmd.reflections.stage < 10)
+        cp_reflection_dispatch(list, signature_desc, max_command_count, arg_impl, arg_buffer_offset, count_buffer);
+    if (list->cmd.view_versions.phase || list->cmd.view_versions.hdr)
+    {
+        if (signature_desc->NumArgumentDescs != 1 ||
+            signature_desc->pArgumentDescs[0].Type != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ||
+            arg_buffer == list->cmd.view_versions.resource || count_buffer == list->cmd.view_versions.resource)
+        {
+            list->cmd.view_versions.invalid = true;
+        }
+        cp_view_draw(list, true);
+    }
     TRACE("iface %p, command_signature %p, max_command_count %u, arg_buffer %p, "
             "arg_buffer_offset %#"PRIx64", count_buffer %p, count_buffer_offset %#"PRIx64".\n",
             iface, command_signature, max_command_count, arg_buffer, arg_buffer_offset,
@@ -19570,6 +20739,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT(d3d12_comm
         UINT dependent_resource_count, ID3D12Resource * const *dependent_resources,
         const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges)
 {
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     FIXME("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
             "src_offset %#"PRIx64", dependent_resource_count %u, "
             "dependent_resources %p, dependent_sub_resource_ranges %p stub!\n",
@@ -19583,6 +20753,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT64(d3d12_co
         UINT dependent_resource_count, ID3D12Resource * const *dependent_resources,
         const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges)
 {
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     FIXME("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
             "src_offset %#"PRIx64", dependent_resource_count %u, "
             "dependent_resources %p, dependent_sub_resource_ranges %p stub!\n",
@@ -20515,6 +21686,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresourceRegion(d3d12_
     VkOffset3D dst_offset;
     VkExtent3D extent;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, dst_resource %p, dst_sub_resource_idx %u, "
             "dst_x %u, dst_y %u, src_resource %p, src_sub_resource_idx %u, "
             "src_rect %p, format %#x, mode %#x!\n",
@@ -20655,9 +21827,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresourceRegion(d3d12_
             overlapping_subresource, VK_PIPELINE_STAGE_2_RESOLVE_BIT,
             VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
-        if (barriers.image_barrier_count == 0 &&
-                barriers.vk_memory_barrier.dstStageMask == 0 &&
-                barriers.vk_memory_barrier.srcStageMask == 0)
+        if (barriers.image_barrier_count == 0 && barriers.memory_barrier_count == 0)
         {
             /* Remember that there is a potential WAW hazard. */
             d3d12_command_list_register_pending_transfer_image_write(
@@ -20729,6 +21899,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
     size_t batch_entry;
     unsigned int i;
 
+    if (!list->cmd.cp_view_started || (list->cmd.view_versions.phase && !list->cmd.view_versions.invalid) ||
+        (list->cmd.reflections.stage && list->cmd.reflections.stage < 10))
+    {
+        /* Ignore only breadcrumbs already skipped by this game's existing
+         * profile, with no pending writes for the marker to flush. */
+        for (i = 0; i < count; i++)
+            if (!modes || modes[i] == D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT ||
+                !VKD3D_CONFIG_FLAG_IS_SET(SKIP_WBI_MARKERS) || list->wbi_batch.batch_len)
+            {
+                cp_view_other(list);
+                break;
+            }
+    }
     TRACE("iface %p, count %u, parameters %p, modes %p.\n", iface, count, parameters, modes);
 
     /* Always flush WBI batch if we're outside a render pass instance, since
@@ -21425,6 +22608,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
     VkFormat prev_dsv_format;
     unsigned int i, rt_index;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, rt_count %u, render_targets %p, depth_stencil %p, flags %#x.\n",
             iface, rt_count, render_targets, depth_stencil, flags);
 
@@ -21764,6 +22948,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_InitializeMetaCommand(d3d12_com
     struct d3d12_meta_command *meta_command_object = impl_from_ID3D12MetaCommand(meta_command);
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, meta_command %p, parameter_data %p, parameter_size %zu.\n",
             iface, meta_command, parameter_data, parameter_size);
 
@@ -21786,6 +22971,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteMetaCommand(d3d12_comman
     struct d3d12_meta_command *meta_command_object = impl_from_ID3D12MetaCommand(meta_command);
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, meta_command %p, parameter_data %p, parameter_size %zu.\n",
             iface, meta_command, parameter_data, parameter_size);
 
@@ -22449,6 +23635,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BuildRaytracingAccelerationStru
     struct d3d12_rtas_batch_state *rtas_batch = &list->rtas_batch;
     bool assume_hazard;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, desc %p, num_postbuild_info_descs %u, postbuild_info_descs %p\n",
             iface, desc, num_postbuild_info_descs, postbuild_info_descs);
 
@@ -22514,6 +23701,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_EmitRaytracingAccelerationStruc
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
     uint32_t i;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, desc %p, num_acceleration_structures %u, src_data %p\n",
             iface, desc, num_acceleration_structures, src_data);
 
@@ -22556,6 +23744,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyRaytracingAccelerationStruc
     VkAccelerationStructureKHR src_as;
     enum vkd3d_rtas_kind rtas_kind;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, dst_data %#"PRIx64", src_data %#"PRIx64", mode %u\n",
           iface, dst_data, src_data, mode);
 
@@ -22614,6 +23803,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPipelineState1(d3d12_command
 {
     struct d3d12_rt_state_object *state = rt_impl_from_ID3D12StateObject(state_object);
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, state_object %p\n", iface, state_object);
 
     if (list->rt_state == state)
@@ -22675,6 +23865,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchRays(d3d12_command_list
     VkStridedDeviceAddressRegionKHR hit_table;
     uint64_t width_times_height;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, desc %p\n", iface, desc);
 
     d3d12_command_list_check_render_pass_validation(list, "DispatchRays called within a render pass.\n", true);
@@ -22855,6 +24046,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(d3d12_command_list
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     struct vkd3d_scratch_allocation scratch;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
 
     d3d12_command_list_flush_dgc_batch(list);
@@ -22926,6 +24118,9 @@ static void d3d12_command_list_merge_copy_tracking_global_barrier(struct d3d12_c
 static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_command_list *list,
         D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access)
 {
+    /* The umbrella scopes include input assembly, but it can only perform some types of access.
+     * Adding the stages anyway makes all later geometry work wait for a barrier that does not concern it. */
+    const bool any_access = access == D3D12_BARRIER_ACCESS_COMMON || access == D3D12_BARRIER_ACCESS_NO_ACCESS;
     VkPipelineStageFlags2 stages = 0;
 
     /* Resolve umbrella scopes. */
@@ -22945,11 +24140,13 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
 
     if (sync & D3D12_BARRIER_SYNC_DRAW)
     {
-        sync |= D3D12_BARRIER_SYNC_INDEX_INPUT |
-                D3D12_BARRIER_SYNC_VERTEX_SHADING |
+        sync |= D3D12_BARRIER_SYNC_VERTEX_SHADING |
                 D3D12_BARRIER_SYNC_PIXEL_SHADING |
                 D3D12_BARRIER_SYNC_DEPTH_STENCIL |
                 D3D12_BARRIER_SYNC_RENDER_TARGET;
+
+        if (any_access || (access & D3D12_BARRIER_ACCESS_INDEX_BUFFER))
+            sync |= D3D12_BARRIER_SYNC_INDEX_INPUT;
     }
 
     if (sync & D3D12_BARRIER_SYNC_ALL_SHADING)
@@ -22976,8 +24173,9 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
 
     if (sync & D3D12_BARRIER_SYNC_VERTEX_SHADING)
     {
-        stages |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
-                VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+        stages |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+        if (any_access || (access & D3D12_BARRIER_ACCESS_VERTEX_BUFFER))
+            stages |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
         if (access == D3D12_BARRIER_ACCESS_COMMON || (access & D3D12_BARRIER_ACCESS_STREAM_OUTPUT))
             stages |= VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
     }
@@ -23051,7 +24249,13 @@ static VkAccessFlags2 vk_access_flags_from_d3d12_barrier(struct d3d12_command_li
     if (access & D3D12_BARRIER_ACCESS_VERTEX_BUFFER)
         vk_access |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
     if (access & D3D12_BARRIER_ACCESS_CONSTANT_BUFFER)
+    {
         vk_access |= VK_ACCESS_2_UNIFORM_READ_BIT;
+
+        /* We might not read constants through a uniform buffer. */
+        if (list->device->bindless_state.flags & (VKD3D_BINDLESS_CBV_AS_SSBO | VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV))
+            vk_access |= VK_ACCESS_2_SHADER_READ_BIT;
+    }
     if (access & D3D12_BARRIER_ACCESS_INDEX_BUFFER)
         vk_access |= VK_ACCESS_2_INDEX_READ_BIT;
     if (access & D3D12_BARRIER_ACCESS_RENDER_TARGET)
@@ -23542,6 +24746,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_Barrier(d3d12_command_list_ifac
     const D3D12_BARRIER_GROUP *group;
     unsigned int i, num_barriers;
 
+    cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
     TRACE("iface %p, NumBarrierGroups %u, D3D12_BARRIER_GROUP %p\n",
             iface, NumBarrierGroups, pBarrierGroups);
 
@@ -23822,6 +25027,20 @@ static struct d3d12_command_list *unsafe_impl_from_ID3D12CommandList(ID3D12Comma
     if (!iface)
         return NULL;
     return CONTAINING_RECORD(iface, struct d3d12_command_list, ID3D12GraphicsCommandList_iface);
+}
+
+static struct d3d12_command_list *cp_view_next(const struct cp_view_record *v,
+                                             ID3D12CommandList *const *lists, UINT count)
+{
+    struct d3d12_command_list *next;
+    if (!count)
+        return NULL;
+    next = unsafe_impl_from_ID3D12CommandList(lists[0]);
+    if (!v->mixed_release)
+        return next;
+    if (count < 2 || !next || !cp_view_depth_only(v, next))
+        return NULL;
+    return unsafe_impl_from_ID3D12CommandList(lists[1]);
 }
 
 extern CONST_VTBL struct ID3D12GraphicsCommandListExt2Vtbl d3d12_command_list_vkd3d_ext_vtbl;
@@ -24187,6 +25406,73 @@ static unsigned int vkd3d_get_tile_index_from_region(const struct d3d12_sparse_i
     return tile_index < sparse->tile_count ? tile_index : VKD3D_INVALID_TILE_INDEX;
 }
 
+struct vkd3d_sparse_bind_order
+{
+    uint32_t tile;
+    uint32_t index;
+};
+
+static int vkd3d_sparse_bind_order_compare(const void *a, const void *b)
+{
+    const struct vkd3d_sparse_bind_order *x = a, *y = b;
+
+    if (x->tile != y->tile)
+        return x->tile < y->tile ? -1 : 1;
+    return x->index < y->index ? -1 : (x->index > y->index);
+}
+
+/* An application may map one tile more than once in a call: the last mapping
+ * counts, in the place of the first. Works on the call's own binds, so the
+ * cost follows what the call maps rather than the size of the resource. */
+static bool vkd3d_sparse_binds_keep_last(struct vkd3d_sparse_memory_bind *binds, unsigned int *count)
+{
+    struct vkd3d_sparse_bind_order *order;
+    unsigned int i, j, k, n = *count;
+
+    for (i = 1; i < n; i++)
+        if (binds[i].dst_tile <= binds[i - 1].dst_tile)
+            break;
+
+    /* Tiles in rising order: none twice. */
+    if (i >= n)
+        return true;
+
+    if (!(order = vkd3d_malloc(n * sizeof(*order))))
+        return false;
+
+    for (i = 0; i < n; i++)
+    {
+        order[i].tile = binds[i].dst_tile;
+        order[i].index = i;
+    }
+
+    qsort(order, n, sizeof(*order), vkd3d_sparse_bind_order_compare);
+
+    for (i = 0; i < n; i = j)
+    {
+        for (j = i + 1; j < n && order[j].tile == order[i].tile; j++)
+            ;
+
+        if (j - i > 1)
+        {
+            binds[order[i].index] = binds[order[j - 1].index];
+            for (k = i + 1; k < j; k++)
+                binds[order[k].index].dst_tile = VKD3D_INVALID_TILE_INDEX;
+        }
+    }
+
+    vkd3d_free(order);
+
+    for (i = j = 0; i < n; i++)
+    {
+        if (binds[i].dst_tile != VKD3D_INVALID_TILE_INDEX)
+            binds[j++] = binds[i];
+    }
+
+    *count = j;
+    return true;
+}
+
 VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueue *iface,
         ID3D12Resource *resource, UINT region_count, const D3D12_TILED_RESOURCE_COORDINATE *region_coords,
         const D3D12_TILE_REGION_SIZE *region_sizes, ID3D12Heap *heap, UINT range_count,
@@ -24207,8 +25493,6 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     UINT range_size, range_offset;
     size_t bind_infos_size = 0;
     VkDeviceSize heap_offset;
-    uint32_t *bound_tiles;
-    unsigned int i;
 
     TRACE("iface %p, resource %p, region_count %u, region_coords %p, "
             "region_sizes %p, heap %p, range_count %u, range_flags %p, heap_range_offsets %p, "
@@ -24258,15 +25542,6 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     range_size = ~0u;
     range_offset = 0;
 
-    if (!(bound_tiles = vkd3d_calloc(sparse->tile_count, sizeof(*bound_tiles))))
-    {
-        ERR("Failed to allocate tile mapping table.\n");
-        return;
-    }
-
-    for (i = 0; i < sparse->tile_count; i++)
-        bound_tiles[i] = VKD3D_INVALID_TILE_INDEX;
-
     while (region_idx < region_count && range_idx < range_count)
     {
         if (range_tile == 0)
@@ -24305,24 +25580,14 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
 
             if (tile_index != VKD3D_INVALID_TILE_INDEX)
             {
-                if (bound_tiles[tile_index] == VKD3D_INVALID_TILE_INDEX)
+                if (!vkd3d_array_reserve((void **)&sub.bind_sparse.bind_infos, &bind_infos_size,
+                        sub.bind_sparse.bind_count + 1, sizeof(*sub.bind_sparse.bind_infos)))
                 {
-                    if (!vkd3d_array_reserve((void **)&sub.bind_sparse.bind_infos, &bind_infos_size,
-                            sub.bind_sparse.bind_count + 1, sizeof(*sub.bind_sparse.bind_infos)))
-                    {
-                        ERR("Failed to allocate bind info array.\n");
-                        goto fail;
-                    }
-
-                    bound_tiles[tile_index] = sub.bind_sparse.bind_count;
-                    bind = &sub.bind_sparse.bind_infos[sub.bind_sparse.bind_count++];
-                }
-                else
-                {
-                    /* App binds the same tile multiple times, use last binding. */
-                    bind = &sub.bind_sparse.bind_infos[bound_tiles[tile_index]];
+                    ERR("Failed to allocate bind info array.\n");
+                    goto fail;
                 }
 
+                bind = &sub.bind_sparse.bind_infos[sub.bind_sparse.bind_count++];
                 bind->dst_tile = tile_index;
                 bind->src_tile = 0;
 
@@ -24371,14 +25636,17 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     if (sub.bind_sparse.bind_count == 0)
         goto fail;
 
-    vkd3d_free(bound_tiles);
+    if (!vkd3d_sparse_binds_keep_last(sub.bind_sparse.bind_infos, &sub.bind_sparse.bind_count))
+    {
+        ERR("Failed to allocate bind order array.\n");
+        goto fail;
+    }
 
     d3d12_resource_incref(res);
     d3d12_command_queue_add_submission(command_queue, &sub);
     return;
 
 fail:
-    vkd3d_free(bound_tiles);
     vkd3d_free(sub.bind_sparse.bind_infos);
 }
 
@@ -24620,6 +25888,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
     uint32_t *cmd_cost;
     const struct vkd3d_render_pass_key *rp_active_key = NULL;
     uint32_t rp_prev_entry = UINT32_MAX;
+    bool skip_prefix, cp_reflection_published;
     uint8_t *cmd_continues = NULL;
     unsigned int iter;
     unsigned int i;
@@ -24811,6 +26080,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
         num_transitions += cmd_list->init_transitions_count;
 
         allocators[i] = cmd_list->submit_allocator;
+        cp_reflection_published = false;
+        skip_prefix =
+            cmd_list->cmd.view_versions.count &&
+            cp_view_publish(
+                cmd_list, cp_view_next(&cmd_list->cmd.view_versions, command_lists + i + 1, command_list_count - i - 1),
+                &cp_reflection_published);
 
         /* If we cannot hoist, we need to break suspend-resume :'( */
         if (hazard_query_resets && cmd_list->cmd.vk_query_reset_commands)
@@ -24875,6 +26150,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
                 buffer->commandBuffer = cmd_list->cmd.suspend_resume.resume.vk_fixup_cmd_buffer;
             }
 
+            if (iter == 1 && skip_prefix)
+            {
+                num_command_buffers--;
+                rp_active_key = NULL;
+                continue;
+            }
             cmd_cost[cmd_submit_count] = cmd_list->cmd.iterations[iter].estimated_cost;
 
             /* The list's only command buffer begins by continuing the render
@@ -24913,6 +26194,10 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
             /* Pilfer this for purposes of signalling aux data. No need to allocate more stuff just to signal this. */
             buffer->deviceMask = cmd_list->cmd.iterations[iter].fallback ? VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE : 0;
         }
+
+        if (cp_reflection_published && cmd_list->cmd.reflections.stage == 10 && cmd_list->cmd.iteration_count == 4 &&
+            cmd_submit_count >= 4)
+            cp_reflection_submit(cmd_list, buffers + cmd_submit_count - 4, cmd_cost + cmd_submit_count - 4);
 
         need_suspend_fixup = cmd_list->cmd.suspend_resume.suspend.vk_fixup_cmd_buffer && (i + 1 == command_list_count ||
                 !d3d12_command_list_render_pass_suspend_resume_avoids_fixup(

@@ -845,27 +845,42 @@ static HRESULT vkd3d_select_memory_flags(struct d3d12_device *device, const D3D1
     return S_OK;
 }
 
+static void vkd3d_fill_global_buffer_desc(D3D12_RESOURCE_DESC1 *resource_desc, VkDeviceSize size,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags)
+{
+    memset(resource_desc, 0, sizeof(*resource_desc));
+    resource_desc->Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    resource_desc->Width = size;
+    resource_desc->Height = 1;
+    resource_desc->DepthOrArraySize = 1;
+    resource_desc->MipLevels = 1;
+    resource_desc->SampleDesc.Count = 1;
+    resource_desc->Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    if (heap_flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)
+        resource_desc->Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+
+    if (heap_properties->Type != D3D12_HEAP_TYPE_UPLOAD &&
+            heap_properties->Type != D3D12_HEAP_TYPE_READBACK)
+        resource_desc->Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+}
+
 static HRESULT vkd3d_create_global_buffer(struct d3d12_device *device, VkDeviceSize size, const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, VkBuffer *vk_buffer)
 {
     D3D12_RESOURCE_DESC1 resource_desc;
 
-    memset(&resource_desc, 0, sizeof(resource_desc));
-    resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    resource_desc.Width = size;
-    resource_desc.Height = 1;
-    resource_desc.DepthOrArraySize = 1;
-    resource_desc.MipLevels = 1;
-    resource_desc.SampleDesc.Count = 1;
-    resource_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-    if (heap_flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)
-        resource_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
-
-    if (heap_properties->Type != D3D12_HEAP_TYPE_UPLOAD &&
-            heap_properties->Type != D3D12_HEAP_TYPE_READBACK)
-        resource_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-
+    vkd3d_fill_global_buffer_desc(&resource_desc, size, heap_properties, heap_flags);
     return vkd3d_create_buffer(device, heap_properties, heap_flags, &resource_desc, "global-buffer", vk_buffer);
+}
+
+static HRESULT vkd3d_get_global_buffer_memory_requirements(struct d3d12_device *device, VkDeviceSize size,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        VkMemoryRequirements *memory_requirements)
+{
+    D3D12_RESOURCE_DESC1 resource_desc;
+
+    vkd3d_fill_global_buffer_desc(&resource_desc, size, heap_properties, heap_flags);
+    return vkd3d_get_buffer_memory_requirements(device, heap_properties, heap_flags, &resource_desc, memory_requirements);
 }
 
 static void vkd3d_report_memory_budget(struct d3d12_device *device)
@@ -1412,6 +1427,20 @@ static bool d3d12_device_aligns_bda_64k(struct d3d12_device *device)
     return device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_MESA_TURNIP;
 }
 
+static bool vkd3d_allocation_needs_padded_bda(struct d3d12_device *device,
+        const struct vkd3d_allocate_memory_info *info)
+{
+    if (device->device_info.buffer_device_address_allocation_alignment_features.bufferDeviceAddressAllocationAlignment)
+        return false;
+
+    return (!info->explicit_global_buffer_usage ||
+            (info->explicit_global_buffer_usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) &&
+            !(info->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) &&
+            (info->flags & VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS) &&
+            !d3d12_device_aligns_bda_64k(device) && !info->host_ptr && !info->pNext &&
+            info->memory_requirements.alignment >= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+}
+
 static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allocation, struct d3d12_device *device,
         struct vkd3d_memory_allocator *allocator, const struct vkd3d_allocate_memory_info *info)
 {
@@ -1467,21 +1496,13 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
          * For sparse, Turnip reports 64k alignment, but it's actually 4k, so our hacky workarounds
          * will anger VVL, but should just work in reality. Other vendors might not like that though ...
          */
-        if (!device->device_info.buffer_device_address_allocation_alignment_features.bufferDeviceAddressAllocationAlignment)
+        if (vkd3d_allocation_needs_padded_bda(device, info))
         {
-            if ((!info->explicit_global_buffer_usage ||
-                    (info->explicit_global_buffer_usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) &&
-                !(info->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) &&
-                (info->flags & VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS) &&
-                !d3d12_device_aligns_bda_64k(device) && !host_ptr && !info->pNext &&
-                info->memory_requirements.alignment >= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
-            {
-                /* D3D12 implementations do not honor 4 MiB alignment here.
-                 * NV and AMD both seem to target the maximum alignment they need for MSAA,
-                 * which is max 256k it seems. */
-                padded_memory_requirement_size += D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-                padded_bda = true;
-            }
+            /* D3D12 implementations do not honor 4 MiB alignment here.
+             * NV and AMD both seem to target the maximum alignment they need for MSAA,
+             * which is max 256k it seems. */
+            padded_memory_requirement_size += D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+            padded_bda = true;
         }
 
         if (info->explicit_global_buffer_usage)
@@ -1521,6 +1542,21 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
                     allocation->resource.cookie.index);
         }
     }
+    else if (allocation->flags & VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER)
+    {
+        /* Query exact global-buffer requirements without creating or binding a VkBuffer yet,
+         * so heaps used purely for sparse tile mappings or placed textures never alias a live
+         * direct buffer VA onto the VkDeviceMemory. */
+        assert(!info->explicit_global_buffer_usage);
+        assert(!vkd3d_allocation_needs_padded_bda(device, info));
+
+        if (FAILED(hr = vkd3d_get_global_buffer_memory_requirements(device, info->memory_requirements.size,
+                &info->heap_properties, info->heap_flags, &memory_requirements)))
+            return hr;
+
+        memory_requirements.memoryTypeBits &= info->memory_requirements.memoryTypeBits;
+        request_bda = true;
+    }
     else
     {
         /* Respect existing memory requirements since there may not
@@ -1555,9 +1591,10 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
             flags_info.flags |= VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
     }
 
-    if (allocation->resource.vk_buffer && request_bda)
+    if (request_bda)
     {
-        allocation->flags |= VKD3D_ALLOCATION_FLAG_GPU_ADDRESS;
+        if (allocation->resource.vk_buffer)
+            allocation->flags |= VKD3D_ALLOCATION_FLAG_GPU_ADDRESS;
         flags_info.flags |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
 
         if (device->device_info.buffer_device_address_allocation_alignment_features.bufferDeviceAddressAllocationAlignment)
@@ -1738,6 +1775,80 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
 
     TRACE("Created allocation %p on memory type %u (%"PRIu64" bytes).\n",
             allocation, allocation->device_allocation.vk_memory_type, allocation->resource.size);
+    return S_OK;
+}
+
+HRESULT vkd3d_memory_allocation_create_global_buffer(struct vkd3d_memory_allocation *allocation,
+        struct d3d12_device *device, struct vkd3d_memory_allocator *allocator,
+        const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+        VkDeviceSize alignment)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkBindBufferMemoryInfo bind_info;
+    VkDeviceSize required_alignment;
+    VkBuffer vk_buffer;
+    VkResult vr;
+    HRESULT hr;
+
+    assert(allocation->flags & VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER);
+    assert(!(allocation->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER));
+    assert(!allocation->chunk);
+    assert(allocation->offset == 0);
+    assert(allocation->realignment_offset == 0);
+    assert(allocation->resource.vk_buffer == VK_NULL_HANDLE);
+
+    if (FAILED(hr = vkd3d_create_global_buffer(device, allocation->resource.size,
+            heap_properties, heap_flags, &vk_buffer)))
+        return hr;
+
+    if (vkd3d_address_binding_tracker_active(&device->address_binding_tracker))
+    {
+        vkd3d_address_binding_tracker_assign_cookie(&device->address_binding_tracker,
+                VK_OBJECT_TYPE_BUFFER, (uint64_t)vk_buffer,
+                allocation->resource.cookie.index);
+    }
+
+    bind_info.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+    bind_info.pNext = NULL;
+    bind_info.buffer = vk_buffer;
+    bind_info.memory = allocation->device_allocation.vk_memory;
+    bind_info.memoryOffset = 0;
+
+    if ((vr = VK_CALL(vkBindBufferMemory2(device->vk_device, 1, &bind_info))) < 0)
+    {
+        ERR("Failed to bind lazy global buffer memory, vr %d.\n", vr);
+        VK_CALL(vkDestroyBuffer(device->vk_device, vk_buffer, NULL));
+        return hresult_from_vk_result(vr);
+    }
+
+    allocation->resource.vk_buffer = vk_buffer;
+    if (FAILED(hr = vkd3d_allocation_assign_gpu_address(allocation, device, allocator)))
+    {
+        allocation->resource.vk_buffer = VK_NULL_HANDLE;
+        VK_CALL(vkDestroyBuffer(device->vk_device, vk_buffer, NULL));
+        return hr;
+    }
+
+    required_alignment = min(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, alignment);
+    if (required_alignment && (allocation->resource.va & (required_alignment - 1)))
+    {
+        FIXME_ONCE("Requested alignment of %"PRIx64", but got GPU VA of %"PRIx64" for intended start of heap, "
+                "which is not aligned as expected. "
+                "If application relies on this alignment, weird things might happen.\n",
+                required_alignment, allocation->resource.va);
+    }
+
+    if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
+    {
+        char name_buffer[1024];
+        snprintf(name_buffer, sizeof(name_buffer), "GlobalBuffer (cookie %u)",
+                allocation->resource.cookie.index);
+        vkd3d_set_vk_object_name(device, (uint64_t)vk_buffer,
+                VK_OBJECT_TYPE_BUFFER, name_buffer);
+    }
+
+    allocation->flags |= VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER | VKD3D_ALLOCATION_FLAG_GPU_ADDRESS;
+    allocation->flags &= ~VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER;
     return S_OK;
 }
 
@@ -2320,8 +2431,25 @@ HRESULT vkd3d_allocate_memory(struct d3d12_device *device, struct vkd3d_memory_a
         /* If we're not going to suballocate or clear the allocation, there is no need to create a placed buffer.
          * This helps reduce churn in capture tools. */
         tmp_info = *info;
-        tmp_info.flags &= ~VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER;
+        tmp_info.flags &= ~(VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER | VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER);
         tmp_info.explicit_global_buffer_usage = 0;
+        info = &tmp_info;
+    }
+    else if (info->flags & VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER)
+    {
+        bool can_defer_global_buffer = !suballocate &&
+                !needs_command_clear &&
+                (info->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER) &&
+                !info->explicit_global_buffer_usage &&
+                !vkd3d_allocation_needs_padded_bda(device, info) &&
+                !(VKD3D_CONFIG_FLAG_IS_SET(DAMAGE_NOT_ZEROED_ALLOCATIONS) &&
+                        (info->heap_flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED));
+
+        tmp_info = *info;
+        if (can_defer_global_buffer)
+            tmp_info.flags &= ~VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER;
+        else
+            tmp_info.flags &= ~VKD3D_ALLOCATION_FLAG_LAZY_GLOBAL_BUFFER;
         info = &tmp_info;
     }
 

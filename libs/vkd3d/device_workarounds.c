@@ -36,6 +36,7 @@ enum vkd3d_application_feature_override
     VKD3D_APPLICATION_FEATURE_BROKEN_WAVE128_REQUESTS = 1 << 7,
     VKD3D_APPLICATION_FEATURE_REQUIRES_MIN16_DENORMS = 1 << 8,
     VKD3D_APPLICATION_FEATURE_ATTEMPTS_COMPLEX_MULTIVIEW = 1 << 9,
+    VKD3D_APPLICATION_FEATURE_VIEW_VERSIONS = 1 << 10,
 };
 
 static enum vkd3d_application_feature_override vkd3d_application_feature_override;
@@ -756,6 +757,16 @@ bool vkd3d_application_has_broken_wave128(void)
 bool vkd3d_application_requires_min16_denorms(void)
 {
     return (vkd3d_application_feature_override & VKD3D_APPLICATION_FEATURE_REQUIRES_MIN16_DENORMS) != 0;
+}
+
+bool d3d12_device_uses_view_versions(const struct d3d12_device *device)
+{
+    return (vkd3d_application_feature_override & VKD3D_APPLICATION_FEATURE_VIEW_VERSIONS) &&
+            d3d12_device_uses_borealis_queue_policy(device) &&
+            d3d12_device_uses_descriptor_buffers(device) &&
+            !d3d12_device_use_embedded_mutable_descriptors(device) &&
+            device->device_info.descriptor_buffer_properties.robustUniformBufferDescriptorSize == 16 &&
+            vkd3d_bindless_state_get_cbv_descriptor_type(&device->bindless_state) == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 }
 
 bool vkd3d_application_attempts_complex_multiview(void)
