@@ -9459,7 +9459,7 @@ static D3D12_SAMPLER_FEEDBACK_TIER d3d12_device_determine_sampler_feedback_tier(
     return D3D12_SAMPLER_FEEDBACK_TIER_0_9;
 }
 
-static uint32_t d3d12_device_get_max_view_descriptor_buffer_count(struct d3d12_device *device)
+uint32_t d3d12_device_get_view_descriptor_buffer_capacity(const struct d3d12_device *device)
 {
     const VkPhysicalDeviceDescriptorBufferPropertiesEXT *props = &device->device_info.descriptor_buffer_properties;
     const VkPhysicalDeviceVulkan12Properties *limits = &device->device_info.vulkan_1_2_properties;
@@ -9467,11 +9467,15 @@ static uint32_t d3d12_device_get_max_view_descriptor_buffer_count(struct d3d12_d
      * at most 64 descriptors each, plus the descriptor QA pad descriptor. */
     const uint32_t reserved_count = VKD3D_BINDLESS_SET_MAX_EXTRA_BINDINGS * 64 +
             VKD3D_DESCRIPTOR_DEBUG_NUM_PAD_DESCRIPTORS;
+    uint32_t mutable_size = vkd3d_bindless_get_mutable_descriptor_type_size(device);
     VkDeviceSize count;
+
+    if (!mutable_size)
+        return 0;
 
     /* Worst case, raw and typed views live side by side in two sets of the same
      * descriptor buffer (MUTABLE_TYPE_SPLIT_RAW_TYPED without embedding). */
-    count = props->maxResourceDescriptorBufferRange / (2 * vkd3d_bindless_get_mutable_descriptor_type_size(device));
+    count = props->maxResourceDescriptorBufferRange / (2 * (VkDeviceSize)mutable_size);
 
     /* The mutable binding counts against the limit of every type it can hold,
      * for the set and for each stage, since it is visible to all stages. */
@@ -9485,11 +9489,18 @@ static uint32_t d3d12_device_get_max_view_descriptor_buffer_count(struct d3d12_d
     count = min(count, limits->maxPerStageDescriptorUpdateAfterBindStorageImages);
     count = min(count, limits->maxPerStageUpdateAfterBindResources);
 
-    if (count < VKD3D_MIN_VIEW_DESCRIPTOR_COUNT + reserved_count)
-        return VKD3D_MIN_VIEW_DESCRIPTOR_COUNT;
+    if (count <= reserved_count)
+        return 0;
 
     /* Don't report ridiculously large numbers here for safety, same as the descriptor heap path. */
-    return min(16000000, count - reserved_count);
+    return (uint32_t)min(UINT64_C(16000000), count - reserved_count);
+}
+
+static uint32_t d3d12_device_get_max_view_descriptor_buffer_count(const struct d3d12_device *device)
+{
+    uint32_t count = d3d12_device_get_view_descriptor_buffer_capacity(device);
+
+    return max((uint32_t)VKD3D_MIN_VIEW_DESCRIPTOR_COUNT, count);
 }
 
 uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device, D3D12_DESCRIPTOR_HEAP_TYPE heap_type)

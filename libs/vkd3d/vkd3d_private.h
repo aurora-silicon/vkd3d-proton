@@ -6271,6 +6271,7 @@ VkPipeline d3d12_device_get_or_create_vertex_input_pipeline(struct d3d12_device 
 VkPipeline d3d12_device_get_or_create_fragment_output_pipeline(struct d3d12_device *device,
         const struct vkd3d_fragment_output_pipeline_desc *desc);
 
+uint32_t d3d12_device_get_view_descriptor_buffer_capacity(const struct d3d12_device *device);
 uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device, D3D12_DESCRIPTOR_HEAP_TYPE heap_type);
 
 static inline struct d3d12_device *unsafe_impl_from_ID3D12Device(d3d12_device_iface *iface)
@@ -6513,7 +6514,7 @@ static inline unsigned int d3d12_device_get_descriptor_handle_increment_size(
 }
 
 uint32_t vkd3d_bindless_build_mutable_type_list(VkDescriptorType *list, uint32_t bindless_flags, uint32_t set_flags);
-uint32_t vkd3d_bindless_get_mutable_descriptor_type_size(struct d3d12_device *device);
+uint32_t vkd3d_bindless_get_mutable_descriptor_type_size(const struct d3d12_device *device);
 bool vkd3d_bindless_supports_embedded_mutable_type(struct d3d12_device *device, uint32_t flags);
 
 static inline uint32_t vkd3d_bindless_embedded_mutable_raw_buffer_offset(struct d3d12_device *device)

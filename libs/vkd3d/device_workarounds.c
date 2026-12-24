@@ -766,7 +766,8 @@ bool d3d12_device_uses_view_versions(const struct d3d12_device *device)
             d3d12_device_uses_descriptor_buffers(device) &&
             !d3d12_device_use_embedded_mutable_descriptors(device) &&
             device->device_info.descriptor_buffer_properties.robustUniformBufferDescriptorSize == 16 &&
-            vkd3d_bindless_state_get_cbv_descriptor_type(&device->bindless_state) == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            vkd3d_bindless_state_get_cbv_descriptor_type(&device->bindless_state) == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+            d3d12_device_get_view_descriptor_buffer_capacity(device) >= VKD3D_MIN_VIEW_DESCRIPTOR_COUNT + CP_VIEW_COUNT;
 }
 
 bool vkd3d_application_attempts_complex_multiview(void)
