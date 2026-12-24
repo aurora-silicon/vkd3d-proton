@@ -1544,6 +1544,7 @@ static bool vkd3d_view_entry_compare(const void *key, const struct hash_map_entr
 
 HRESULT vkd3d_view_map_init(struct vkd3d_view_map *view_map)
 {
+    view_map->cp_reflection_resource = NULL;
     view_map->spinlock = 0;
     hash_map_init(&view_map->map, &vkd3d_view_entry_hash, &vkd3d_view_entry_compare, sizeof(struct vkd3d_view_entry));
     return S_OK;
@@ -1645,6 +1646,8 @@ struct vkd3d_view *vkd3d_view_map_create_view2(struct vkd3d_view_map *view_map,
 
         case VKD3D_VIEW_TYPE_IMAGE:
             success = vkd3d_create_texture_view(device, &key->u.texture, &view);
+            if (success)
+                view->cp_reflection_resource = view_map->cp_reflection_resource;
             break;
 
         case VKD3D_VIEW_TYPE_SAMPLER:
@@ -4195,6 +4198,7 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device, uint32_t flags
         vkd3d_free(object);
         return hr;
     }
+    object->view_map.cp_reflection_resource = object;
 
     if (FAILED(hr = vkd3d_private_store_init(&object->private_store)))
     {
@@ -4950,6 +4954,7 @@ static struct vkd3d_view *vkd3d_view_create(enum vkd3d_view_type type)
     if ((view = vkd3d_malloc(sizeof(*view))))
     {
         view->refcount = 1;
+        view->cp_reflection_resource = NULL;
         view->type = type;
         view->cookie = vkd3d_allocate_cookie();
     }
@@ -9522,6 +9527,10 @@ static HRESULT d3d12_descriptor_heap_create_descriptor_buffer(struct d3d12_descr
         return S_OK;
 
     descriptor_count = descriptor_heap->desc.NumDescriptors;
+    if (descriptor_count == VKD3D_MIN_VIEW_DESCRIPTOR_COUNT && d3d12_device_uses_view_versions(device) &&
+            descriptor_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            (descriptor_heap->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+        descriptor_count += CP_VIEW_COUNT;
     if (descriptor_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
             d3d12_descriptor_heap_require_padding_descriptors(device))
     {
