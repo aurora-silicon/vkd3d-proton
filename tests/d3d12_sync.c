@@ -2848,3 +2848,460 @@ void test_uav_barrier_rtas_after_texture_uav(void)
     ID3D12Device5_Release(device5);
     destroy_test_context(&context);
 }
+
+void test_deferred_barrier_graphics_pso_and_war(void)
+{
+    ID3D12PipelineState *cs_uav_pso, *cs_store_pso, *no_uav_pso, *ps_uav_pso, *ps_cbv_pso;
+    ID3D12Resource *uav_buf, *data_buf, *ib_buf, *copy_dst, *query_buf, *upload;
+    ID3D12Resource *cb_red, *cb_blue, *cb_ib_valid, *cb_ib_zero;
+    ID3D12RootSignature *uav_rs, *store_rs, *cbv_rs;
+    D3D12_ROOT_SIGNATURE_DESC root_signature_desc;
+    D3D12_ROOT_PARAMETER root_parameters[2];
+    D3D12_QUERY_HEAP_DESC query_heap_desc;
+    D3D12_RESOURCE_BARRIER split_barrier;
+    D3D12_INDEX_BUFFER_VIEW ibv;
+    ID3D12QueryHeap *query_heap;
+    struct test_context_desc desc;
+    struct resource_readback rb;
+    struct test_context context;
+    uint64_t ts0, ts1, ts2;
+    uint32_t expected, value, zero = 0;
+    unsigned int i;
+    HRESULT hr;
+
+    static const float white[] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    static const struct
+    {
+        uint32_t pad[4];
+        float color[4];
+        uint32_t extra[56];
+    }
+    red_cb_data =
+    {
+        { 0, 0, 0, 0 },
+        { 1.0f, 0.0f, 0.0f, 1.0f },
+        { 0 },
+    },
+    blue_cb_data =
+    {
+        { 0, 0, 0, 0 },
+        { 0.0f, 0.0f, 1.0f, 1.0f },
+        { 0 },
+    };
+    static const struct
+    {
+        uint32_t pad[4];
+        uint32_t data[60];
+    }
+    ib_valid_cb_data =
+    {
+        { 0, 0, 0, 0 },
+        { 0x00010000u, 0x00000002u, 0, 0 },
+    },
+    ib_zero_cb_data =
+    {
+        { 0, 0, 0, 0 },
+        { 0, 0, 0, 0 },
+    };
+
+    static const DWORD cs_uav_code[] =
+    {
+        0x43425844, 0x7909aab0, 0xf8576455, 0x58f9dd61, 0x3e7e64f0, 0x00000001, 0x000000e0, 0x00000003,
+        0x0000002c, 0x0000003c, 0x0000004c, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x00000008, 0x00000000, 0x00000008, 0x58454853, 0x0000008c, 0x00050050, 0x00000023, 0x0100086a,
+        0x04000059, 0x00208e46, 0x00000000, 0x00000001, 0x0300009d, 0x0011e000, 0x00000001, 0x02000068,
+        0x00000001, 0x0400009b, 0x00000040, 0x00000001, 0x00000001, 0x0800001e, 0x00100012, 0x00000000,
+        0x0020800a, 0x00000000, 0x00000000, 0x00004001, 0x0000000a, 0x0a0000ac, 0x0011e000, 0x00000001,
+        0x00004001, 0x00000000, 0x0020800a, 0x00000000, 0x00000000, 0x0010000a, 0x00000000, 0x0100003e,
+    };
+    static const DWORD ps_uav_code[] =
+    {
+        0x43425844, 0x82fbce04, 0xa014204c, 0xc4d46d91, 0x1081c7a7, 0x00000001, 0x00000120, 0x00000003,
+        0x0000002c, 0x0000003c, 0x00000070, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x0000002c, 0x00000001, 0x00000008, 0x00000020, 0x00000000, 0x00000000, 0x00000003, 0x00000000,
+        0x0000000f, 0x545f5653, 0x65677261, 0xabab0074, 0x58454853, 0x000000a8, 0x00000050, 0x0000002a,
+        0x0100086a, 0x04000059, 0x00208e46, 0x00000000, 0x00000001, 0x0300009d, 0x0011e000, 0x00000001,
+        0x03000065, 0x001020f2, 0x00000000, 0x02000068, 0x00000001, 0x0800001e, 0x00100012, 0x00000000,
+        0x0020800a, 0x00000000, 0x00000000, 0x00004001, 0x00000002, 0x0a0000ac, 0x0011e000, 0x00000001,
+        0x00004001, 0x00000000, 0x0020800a, 0x00000000, 0x00000000, 0x0010000a, 0x00000000, 0x08000036,
+        0x001020f2, 0x00000000, 0x00004002, 0x00000000, 0x3f800000, 0x00000000, 0x3f800000, 0x0100003e,
+    };
+    static const DWORD cs_store_code[] =
+    {
+        0x43425844, 0x759a28a0, 0xdd34cd41, 0x73702692, 0x739a66ea, 0x00000001, 0x000000f0, 0x00000003,
+        0x0000002c, 0x0000003c, 0x0000004c, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x00000008, 0x00000000, 0x00000008, 0x58454853, 0x0000009c, 0x00050050, 0x00000027, 0x0100086a,
+        0x04000859, 0x00208e46, 0x00000000, 0x00000005, 0x0300009d, 0x0011e000, 0x00000000, 0x0200005f,
+        0x00022012, 0x02000068, 0x00000001, 0x0400009b, 0x00000004, 0x00000001, 0x00000001, 0x06000029,
+        0x00100012, 0x00000000, 0x0002200a, 0x00004001, 0x00000004, 0x04000036, 0x00100022, 0x00000000,
+        0x0002200a, 0x0a0000a6, 0x0011e0f2, 0x00000000, 0x0010000a, 0x00000000, 0x06208e46, 0x00000000,
+        0x00000001, 0x0010001a, 0x00000000, 0x0100003e,
+    };
+    static const DWORD ps_cbv_code[] =
+    {
+        0x43425844, 0xd18ead43, 0x8b8264c1, 0x9c0a062d, 0xfc843226, 0x00000001, 0x000000e0, 0x00000003,
+        0x0000002c, 0x00000060, 0x00000094, 0x4e475349, 0x0000002c, 0x00000001, 0x00000008, 0x00000020,
+        0x00000000, 0x00000001, 0x00000003, 0x00000000, 0x0000000f, 0x505f5653, 0x5449534f, 0x004e4f49,
+        0x4e47534f, 0x0000002c, 0x00000001, 0x00000008, 0x00000020, 0x00000000, 0x00000000, 0x00000003,
+        0x00000000, 0x0000000f, 0x545f5653, 0x65677261, 0xabab0074, 0x58454853, 0x00000044, 0x00000050,
+        0x00000011, 0x0100086a, 0x04000059, 0x00208e46, 0x00000000, 0x00000001, 0x03000065, 0x001020f2,
+        0x00000000, 0x06000036, 0x001020f2, 0x00000000, 0x00208e46, 0x00000000, 0x00000000, 0x0100003e,
+    };
+    static const D3D12_SHADER_BYTECODE ps_uav = { ps_uav_code, sizeof(ps_uav_code) };
+    static const D3D12_SHADER_BYTECODE ps_cbv = { ps_cbv_code, sizeof(ps_cbv_code) };
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_root_signature = true;
+    desc.no_pipeline = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    /* Root signature for cs_uav / ps_uav: u1 + b0 (1 root constant). */
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    root_parameters[0].Descriptor.ShaderRegister = 1;
+    root_parameters[0].Descriptor.RegisterSpace = 0;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[1].Constants.ShaderRegister = 0;
+    root_parameters[1].Constants.RegisterSpace = 0;
+    root_parameters[1].Constants.Num32BitValues = 1;
+    root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    memset(&root_signature_desc, 0, sizeof(root_signature_desc));
+    root_signature_desc.NumParameters = ARRAY_SIZE(root_parameters);
+    root_signature_desc.pParameters = root_parameters;
+    hr = create_root_signature(context.device, &root_signature_desc, &uav_rs);
+    ok(hr == S_OK, "Failed to create uav root signature, hr %#x.\n", (int)hr);
+
+    /* Root signature for cs_store: b0 (CBV) + u0 (UAV). */
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    root_parameters[0].Descriptor.ShaderRegister = 0;
+    root_parameters[0].Descriptor.RegisterSpace = 0;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    root_parameters[1].Descriptor.ShaderRegister = 0;
+    root_parameters[1].Descriptor.RegisterSpace = 0;
+    root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    hr = create_root_signature(context.device, &root_signature_desc, &store_rs);
+    ok(hr == S_OK, "Failed to create store root signature, hr %#x.\n", (int)hr);
+
+    cbv_rs = create_cb_root_signature(context.device, 0,
+            D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+
+    cs_uav_pso = create_compute_pipeline_state(context.device, uav_rs,
+            shader_bytecode(cs_uav_code, sizeof(cs_uav_code)));
+    cs_store_pso = create_compute_pipeline_state(context.device, store_rs,
+            shader_bytecode(cs_store_code, sizeof(cs_store_code)));
+    no_uav_pso = create_pipeline_state(context.device, uav_rs,
+            context.render_target_desc.Format, NULL, NULL, NULL);
+    ps_uav_pso = create_pipeline_state(context.device, uav_rs,
+            context.render_target_desc.Format, NULL, &ps_uav, NULL);
+    ps_cbv_pso = create_pipeline_state(context.device, cbv_rs,
+            context.render_target_desc.Format, NULL, &ps_cbv, NULL);
+
+    uav_buf = create_default_buffer(context.device, 256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    data_buf = create_default_buffer(context.device, 256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ib_buf = create_default_buffer(context.device, 256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    copy_dst = create_default_buffer(context.device, 256,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    query_buf = create_default_buffer(context.device, 256,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    upload = create_upload_buffer(context.device, sizeof(zero), &zero);
+    cb_red = create_upload_buffer(context.device, sizeof(red_cb_data), &red_cb_data);
+    cb_blue = create_upload_buffer(context.device, sizeof(blue_cb_data), &blue_cb_data);
+    cb_ib_valid = create_upload_buffer(context.device, sizeof(ib_valid_cb_data), &ib_valid_cb_data);
+    cb_ib_zero = create_upload_buffer(context.device, sizeof(ib_zero_cb_data), &ib_zero_cb_data);
+
+    /* Part 1 & 2: Compute burst -> non-UAV graphics draw -> mid-RP switch to PS-UAV draw ->
+     * pure-graphics PS-UAV -> UAV barrier -> PS-UAV -> UAV barrier -> compute dispatch. */
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.list, uav_buf, 0, upload, 0, sizeof(zero));
+    transition_resource_state(context.list, uav_buf,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, uav_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, cs_uav_pso);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(uav_buf));
+
+    expected = 0;
+    for (i = 0; i < 4; i++)
+    {
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(context.list, 1, expected, 0);
+        ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+        uav_barrier(context.list, NULL);
+        expected += 10;
+    }
+
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, context.rtv, white, 0, NULL);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, uav_rs);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+
+    /* Non-UAV graphics PSO must not flush deferred UAV barrier prematurely. */
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, no_uav_pso);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+
+    /* Mid-render-pass switch to PS-UAV PSO must suspend, flush deferred FRAGMENT barrier, and resume. */
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, ps_uav_pso);
+    ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(uav_buf));
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(context.list, 1, expected, 0);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+    expected += 2;
+
+    /* Pure-graphics FRAGMENT -> FRAGMENT UAV barrier (defers COMPUTE) followed by another PS-UAV draw. */
+    uav_barrier(context.list, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(context.list, 1, expected, 0);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+    expected += 2;
+
+    /* Pure-graphics UAV barrier followed by compute dispatch reading final PS-UAV output. */
+    uav_barrier(context.list, NULL);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, uav_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, cs_uav_pso);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(uav_buf));
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(context.list, 1, expected, 0);
+    ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+    expected += 10;
+
+    transition_resource_state(context.list, uav_buf,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(uav_buf, DXGI_FORMAT_R32_UINT, &rb, context.queue, context.list);
+    value = get_readback_uint(&rb, 0, 0, 0);
+    ok(value == expected, "Parts 1-2: got UAV value %u, expected %u.\n", value, expected);
+    release_resource_readback(&rb);
+
+    /* Part 3a: Compute UAV -> GENERIC_READ (deferred non-UAV domain) -> unrelated compute ->
+     * PS CBV draw -> GENERIC_READ -> UAV (WAR) -> compute overwrite. */
+    reset_command_list(context.list, context.allocator);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, store_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, cs_store_pso);
+    ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(cb_red));
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 1,
+            ID3D12Resource_GetGPUVirtualAddress(data_buf));
+    ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+
+    transition_resource_state(context.list, data_buf,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ);
+
+    /* Follow-up unrelated compute dispatch while data_buf's graphics barrier stays deferred. */
+    transition_resource_state(context.list, uav_buf,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, uav_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, cs_uav_pso);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(uav_buf));
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(context.list, 1, expected, 0);
+    ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+    expected += 10;
+
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, context.rtv, white, 0, NULL);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, cbv_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, ps_cbv_pso);
+    ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(data_buf));
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+
+    /* WAR barrier back to UAV and immediate compute overwrite to blue. */
+    transition_resource_state(context.list, data_buf,
+            D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, store_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, cs_store_pso);
+    ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(cb_blue));
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 1,
+            ID3D12Resource_GetGPUVirtualAddress(data_buf));
+    ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+
+    /* Part 3b: UAV -> VERTEX_AND_CONSTANT_BUFFER -> PS CBV draw -> VERTEX_AND_CONSTANT_BUFFER -> UAV
+     * (pure shader/vertex-input WAR without COPY_BIT) + CopyBufferRegion & DrawIndexedInstanced
+     * on a no-resource PSO flushing INDEX_INPUT and COPY from deferred Domain B. */
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    check_sub_resource_uint(context.render_target, 0, context.queue, context.list, 0xff0000ff, 0);
+
+    reset_command_list(context.list, context.allocator);
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+    transition_resource_state(context.list, data_buf,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, context.rtv, white, 0, NULL);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, cbv_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, ps_cbv_pso);
+    ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(data_buf));
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+
+    transition_resource_state(context.list, data_buf,
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, store_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, cs_store_pso);
+    ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(cb_red));
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 1,
+            ID3D12Resource_GetGPUVirtualAddress(data_buf));
+    ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    check_sub_resource_uint(context.render_target, 0, context.queue, context.list, 0xffff0000, 0);
+
+    reset_command_list(context.list, context.allocator);
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+    /* Compute writes index buffer {0, 1, 2} -> GENERIC_READ -> CopyBufferRegion + DrawIndexedInstanced
+     * with no-resource PSO -> WAR overwrite with {0, 0, 0}. */
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, store_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, cs_store_pso);
+    ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(cb_ib_valid));
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 1,
+            ID3D12Resource_GetGPUVirtualAddress(ib_buf));
+    ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+
+    transition_resource_state(context.list, ib_buf,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.list, copy_dst, 0, ib_buf, 0, 16);
+
+    ibv.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(ib_buf);
+    ibv.SizeInBytes = 16;
+    ibv.Format = DXGI_FORMAT_R16_UINT;
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, context.rtv, white, 0, NULL);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, uav_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, no_uav_pso);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_IASetIndexBuffer(context.list, &ibv);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_DrawIndexedInstanced(context.list, 3, 1, 0, 0, 0);
+
+    transition_resource_state(context.list, ib_buf,
+            D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.list, store_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, cs_store_pso);
+    ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(cb_ib_zero));
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.list, 1,
+            ID3D12Resource_GetGPUVirtualAddress(ib_buf));
+    ID3D12GraphicsCommandList_Dispatch(context.list, 1, 1, 1);
+
+    transition_resource_state(context.list, copy_dst,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    check_sub_resource_uint(context.render_target, 0, context.queue, context.list, 0xff00ff00, 0);
+
+    reset_command_list(context.list, context.allocator);
+    get_buffer_readback_with_command_list(copy_dst, DXGI_FORMAT_R32_UINT, &rb, context.queue, context.list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 0x00010000u,
+            "Part 3b copy_dst[0]: got %#x, expected 0x00010000.\n", get_readback_uint(&rb, 0, 0, 0));
+    ok(get_readback_uint(&rb, 1, 0, 0) == 0x00000002u,
+            "Part 3b copy_dst[1]: got %#x, expected 0x00000002.\n", get_readback_uint(&rb, 1, 0, 0));
+    release_resource_readback(&rb);
+
+    /* Part 4: Legacy BEGIN_ONLY split barrier + mid-render-pass EndQuery(TIMESTAMP) +
+     * deferred ResolveQueryData + slot reuse inside an active render pass. */
+    memset(&query_heap_desc, 0, sizeof(query_heap_desc));
+    query_heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    query_heap_desc.Count = 2;
+    hr = ID3D12Device_CreateQueryHeap(context.device, &query_heap_desc,
+            &IID_ID3D12QueryHeap, (void **)&query_heap);
+    ok(hr == S_OK, "Failed to create timestamp query heap, hr %#x.\n", (int)hr);
+
+    reset_command_list(context.list, context.allocator);
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, context.rtv, white, 0, NULL);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(context.list, uav_rs);
+    ID3D12GraphicsCommandList_SetPipelineState(context.list, no_uav_pso);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(context.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+
+    /* Split BEGIN_ONLY barrier on unrelated resource inside active render pass. */
+    memset(&split_barrier, 0, sizeof(split_barrier));
+    split_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    split_barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+    split_barrier.Transition.pResource = uav_buf;
+    split_barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    split_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    split_barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    ID3D12GraphicsCommandList_ResourceBarrier(context.list, 1, &split_barrier);
+
+    /* Mid-render-pass TIMESTAMP EndQuery + ResolveQueryData (deferred until RP ends). */
+    ID3D12GraphicsCommandList_EndQuery(context.list, query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    ID3D12GraphicsCommandList_ResolveQueryData(context.list, query_heap,
+            D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, query_buf, 0);
+
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+
+    ID3D12GraphicsCommandList_EndQuery(context.list, query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+    ID3D12GraphicsCommandList_ResolveQueryData(context.list, query_heap,
+            D3D12_QUERY_TYPE_TIMESTAMP, 1, 1, query_buf, sizeof(uint64_t));
+
+    /* Reuse slot 0 while its resolve is pending: must flush pending resolve before overwriting slot 0. */
+    ID3D12GraphicsCommandList_EndQuery(context.list, query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    ID3D12GraphicsCommandList_ResolveQueryData(context.list, query_heap,
+            D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, query_buf, 2 * sizeof(uint64_t));
+
+    split_barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
+    ID3D12GraphicsCommandList_ResourceBarrier(context.list, 1, &split_barrier);
+    transition_resource_state(context.list, query_buf,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+    get_buffer_readback_with_command_list(query_buf, DXGI_FORMAT_UNKNOWN, &rb, context.queue, context.list);
+    ts0 = get_readback_uint64(&rb, 0, 0);
+    ts1 = get_readback_uint64(&rb, 1, 0);
+    ts2 = get_readback_uint64(&rb, 2, 0);
+    ok(ts0 != 0, "Part 4: ts0 is 0.\n");
+    ok(ts1 != 0, "Part 4: ts1 is 0.\n");
+    ok(ts2 != 0, "Part 4: ts2 is 0.\n");
+    ok(ts1 >= ts0, "Part 4: ts1 %"PRIu64" < ts0 %"PRIu64".\n", ts1, ts0);
+    ok(ts2 >= ts0, "Part 4: ts2 %"PRIu64" < ts0 %"PRIu64".\n", ts2, ts0);
+    release_resource_readback(&rb);
+
+    reset_command_list(context.list, context.allocator);
+    check_sub_resource_uint(context.render_target, 0, context.queue, context.list, 0xff00ff00, 0);
+
+    ID3D12QueryHeap_Release(query_heap);
+    ID3D12Resource_Release(cb_ib_zero);
+    ID3D12Resource_Release(cb_ib_valid);
+    ID3D12Resource_Release(cb_blue);
+    ID3D12Resource_Release(cb_red);
+    ID3D12Resource_Release(upload);
+    ID3D12Resource_Release(query_buf);
+    ID3D12Resource_Release(copy_dst);
+    ID3D12Resource_Release(ib_buf);
+    ID3D12Resource_Release(data_buf);
+    ID3D12Resource_Release(uav_buf);
+    ID3D12PipelineState_Release(ps_cbv_pso);
+    ID3D12PipelineState_Release(ps_uav_pso);
+    ID3D12PipelineState_Release(no_uav_pso);
+    ID3D12PipelineState_Release(cs_store_pso);
+    ID3D12PipelineState_Release(cs_uav_pso);
+    ID3D12RootSignature_Release(cbv_rs);
+    ID3D12RootSignature_Release(store_rs);
+    ID3D12RootSignature_Release(uav_rs);
+    destroy_test_context(&context);
+}

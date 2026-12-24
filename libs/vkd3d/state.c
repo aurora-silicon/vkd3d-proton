@@ -5872,8 +5872,20 @@ static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_s
             geometry_meta = VKD3D_SHADER_META_FLAG_EMITS_TRIANGLES;
     }
 
+    graphics->uav_stages = 0;
+    graphics->resource_stages = 0;
+
     for (i = 0; i < graphics->stage_count; i++)
     {
+        VkPipelineStageFlags2 stage_bit = graphics->cached_desc.bytecode_stages[i] == VK_SHADER_STAGE_FRAGMENT_BIT
+                ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                : VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+
+        if (!(graphics->code[i].meta.flags & VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS))
+            graphics->uav_stages |= stage_bit;
+        if (!(graphics->code[i].meta.flags & VKD3D_SHADER_META_FLAG_NO_RESOURCE_ACCESS))
+            graphics->resource_stages |= stage_bit;
+
         if (graphics->cached_desc.bytecode_stages[i] == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)
             graphics->patch_vertex_count = graphics->code[i].meta.patch_vertex_count;
 

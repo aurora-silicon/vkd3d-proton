@@ -756,6 +756,24 @@ bool vkd3d_shader_hash_range_parse_line(char *line,
     return true;
 }
 
+static bool vkd3d_spirv_storage_class_is_non_resource(SpvStorageClass storage_class)
+{
+    switch (storage_class)
+    {
+        case SpvStorageClassInput:
+        case SpvStorageClassOutput:
+        case SpvStorageClassPushConstant:
+        case SpvStorageClassFunction:
+        case SpvStorageClassPrivate:
+        case SpvStorageClassWorkgroup:
+        case SpvStorageClassTaskPayloadWorkgroupEXT:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
 void vkd3d_shader_extract_feature_meta(struct vkd3d_shader_code *code)
 {
     SpvExecutionModel execution_model = SpvExecutionModelMax;
@@ -763,6 +781,8 @@ void vkd3d_shader_extract_feature_meta(struct vkd3d_shader_code *code)
     unsigned int i, tracked_builtin_count = 0;
     vkd3d_shader_meta_flags_t meta = 0;
     const uint32_t *spirv = code->code;
+    bool has_resource_decl = false;
+    bool reached_function = false;
     SpvExecutionMode execution_mode;
     SpvStorageClass storage_class;
     SpvCapability capability;
@@ -974,9 +994,24 @@ void vkd3d_shader_extract_feature_meta(struct vkd3d_shader_code *code)
                 meta |= VKD3D_SHADER_META_FLAG_USES_FRAGMENT_BARYCENTRIC;
             }
         }
+        else if (op == SpvOpTypePointer && count == 4)
+        {
+            storage_class = spirv[offset + 2];
+            if (!vkd3d_spirv_storage_class_is_non_resource(storage_class))
+                has_resource_decl = true;
+        }
+        else if (op == SpvOpTypeForwardPointer && count == 3)
+        {
+            storage_class = spirv[offset + 2];
+            if (!vkd3d_spirv_storage_class_is_non_resource(storage_class))
+                has_resource_decl = true;
+        }
         else if (op == SpvOpVariable && count >= 4)
         {
             storage_class = spirv[offset + 3];
+
+            if (!vkd3d_spirv_storage_class_is_non_resource(storage_class))
+                has_resource_decl = true;
 
             if (storage_class == SpvStorageClassOutput || storage_class == SpvStorageClassInput)
             {
@@ -1009,6 +1044,7 @@ void vkd3d_shader_extract_feature_meta(struct vkd3d_shader_code *code)
         else if (op == SpvOpFunction)
         {
             /* We're now declaring code, so just stop parsing, there cannot be any capability ops after this. */
+            reached_function = true;
             break;
         }
 
@@ -1016,4 +1052,22 @@ void vkd3d_shader_extract_feature_meta(struct vkd3d_shader_code *code)
     }
 
     code->meta.flags |= meta;
+
+    if (!reached_function ||
+            (code->meta.flags & (VKD3D_SHADER_META_FLAG_USES_RAY_QUERY |
+                    VKD3D_SHADER_META_FLAG_USES_RASTERIZER_ORDERED_VIEWS |
+                    VKD3D_SHADER_META_FLAG_REPLACED)))
+    {
+        code->meta.flags &= ~(VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS |
+                VKD3D_SHADER_META_FLAG_NO_RESOURCE_ACCESS);
+    }
+    else if (has_resource_decl)
+    {
+        code->meta.flags &= ~VKD3D_SHADER_META_FLAG_NO_RESOURCE_ACCESS;
+    }
+    else
+    {
+        code->meta.flags |= VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS |
+                VKD3D_SHADER_META_FLAG_NO_RESOURCE_ACCESS;
+    }
 }
