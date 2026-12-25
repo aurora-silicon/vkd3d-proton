@@ -4238,6 +4238,11 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device, uint32_t flags
     /* RTAS are "special" buffers. They can never transition out of this state. */
     if (initial_state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)
         object->flags |= VKD3D_RESOURCE_ACCELERATION_STRUCTURE;
+    if (initial_state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE ||
+            (desc->Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE))
+    {
+        vkd3d_atomic_uint32_store_explicit(&device->device_has_rtas, 1, vkd3d_memory_order_release);
+    }
     object->initial_state = initial_state;
 
     if (heap_properties)
