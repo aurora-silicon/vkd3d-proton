@@ -20,6 +20,7 @@
 #define __VKD3D_DEBUG_H
 
 #include "vkd3d_common.h"
+#include "vkd3d_atomic.h"
 #include "config_flags.h"
 
 #include <stdarg.h>
@@ -34,6 +35,7 @@
 #ifdef VKD3D_NO_DEBUG_MESSAGES
 #define WARN(...) do { } while (0)
 #define FIXME(...) do { } while (0)
+#define FIXME_ONCE(...) do { } while (0)
 #endif
 
 enum vkd3d_dbg_level
@@ -88,16 +90,25 @@ const char *debugstr_w(const WCHAR *wstr);
 
 #define VKD3D_DBG_LOG_ONCE(first_time_level, level) \
         do { \
-        static bool vkd3d_dbg_next_time; \
+        static uint32_t vkd3d_dbg_logged; \
+        const bool vkd3d_dbg_first_time = \
+                VKD3D_EXPECT_FALSE(!vkd3d_atomic_uint32_load_explicit(&vkd3d_dbg_logged, vkd3d_memory_order_relaxed)) && \
+                !vkd3d_atomic_uint32_exchange_explicit(&vkd3d_dbg_logged, 1, vkd3d_memory_order_relaxed); \
         const enum vkd3d_dbg_channel vkd3d_dbg_channel = VKD3D_DBG_CHANNEL; \
-        const enum vkd3d_dbg_level vkd3d_dbg_level = vkd3d_dbg_next_time \
-        ? VKD3D_DBG_LEVEL_##level : VKD3D_DBG_LEVEL_##first_time_level; \
-        vkd3d_dbg_next_time = true; \
-        VKD3D_DBG_PRINTF
+        const enum vkd3d_dbg_level vkd3d_dbg_level = vkd3d_dbg_first_time \
+                ? VKD3D_DBG_LEVEL_##first_time_level : VKD3D_DBG_LEVEL_##level; \
+        const bool vkd3d_dbg_emit = vkd3d_dbg_level != VKD3D_DBG_LEVEL_TRACE || TRACE_ON(); \
+        VKD3D_DBG_PRINTF_COND
 
 #define VKD3D_DBG_PRINTF(...) \
         VKD3D_DBG_DISABLE_DEBUG_FILE(); \
         vkd3d_dbg_printf(vkd3d_dbg_channel, vkd3d_dbg_level, __FUNCTION__, __VA_ARGS__); } while (0)
+
+#define VKD3D_DBG_PRINTF_COND(...) \
+        if (VKD3D_EXPECT_FALSE(vkd3d_dbg_emit)) { \
+            VKD3D_DBG_DISABLE_DEBUG_FILE(); \
+            vkd3d_dbg_printf(vkd3d_dbg_channel, vkd3d_dbg_level, __FUNCTION__, __VA_ARGS__); \
+        } } while (0)
 
 #ifndef TRACE
 #define TRACE VKD3D_DBG_LOG(TRACE)
@@ -118,7 +129,9 @@ const char *debugstr_w(const WCHAR *wstr);
 #define TRACE_ON() (vkd3d_dbg_get_level(VKD3D_DBG_CHANNEL) == VKD3D_DBG_LEVEL_TRACE)
 #endif
 
+#ifndef FIXME_ONCE
 #define FIXME_ONCE VKD3D_DBG_LOG_ONCE(FIXME, TRACE)
+#endif
 
 static inline const char *debugstr_guid(const GUID *guid)
 {

@@ -339,9 +339,14 @@ struct d3d12_device
     {
         struct
         {
+            bool deviceGeneratedCommands;
+        } device_generated_commands_features;
+        struct
+        {
             uint32_t maxIndirectSequenceCount;
         } device_generated_commands_properties;
     } device_info;
+    uint32_t live_omitted_dgc_preprocess_cls;
     struct
     {
         bool tiler_suspend_resume;
@@ -398,6 +403,8 @@ struct d3d12_command_list
         {
             bool block_resume;
         } suspend_resume;
+        bool omitted_dgc_preprocess;
+        bool synced_deferred_dgc_preprocess;
     } cmd;
     struct
     {
@@ -454,12 +461,26 @@ static bool vkd3d_array_reserve(void **elements, size_t *capacity, size_t elemen
     return true;
 }
 
+static uint32_t vkd3d_atomic_uint32_load_explicit(uint32_t *target, int order)
+{
+    (void)order;
+    return *target;
+}
+
 static uint32_t vkd3d_atomic_uint32_increment(uint32_t *target, int order)
 {
     (void)order;
     return ++(*target);
 }
 #define vkd3d_memory_order_relaxed 0
+#define vkd3d_memory_order_acquire 1
+
+static void d3d12_command_list_sync_deferred_dgc_preprocess_cmd(struct d3d12_command_list *list,
+        VkCommandBuffer cmd_buffer)
+{
+    (void)cmd_buffer;
+    list->cmd.synced_deferred_dgc_preprocess = true;
+}
 
 static void d3d12_command_list_invalidate_current_pipeline(struct d3d12_command_list *list, bool meta_shader)
 {

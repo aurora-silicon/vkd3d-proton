@@ -15321,7 +15321,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetScissorRects(d3d12_command
 
     if (rect_count > ARRAY_SIZE(dyn_state->scissors))
     {
-        FIXME("Rect count %u > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE.\n", rect_count);
+        FIXME_ONCE("Rect count %u > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE.\n", rect_count);
         rect_count = ARRAY_SIZE(dyn_state->scissors);
     }
 
@@ -18544,7 +18544,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(d3d12_command_list
 
     if (!list->device->vk_info.EXT_transform_feedback)
     {
-        FIXME("Transform feedback is not supported by Vulkan implementation.\n");
+        FIXME_ONCE("Transform feedback is not supported by Vulkan implementation.\n");
         return;
     }
 
@@ -22696,7 +22696,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT(d3d12_comm
         const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges)
 {
     cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
-    FIXME("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
+    FIXME_ONCE("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
             "src_offset %#"PRIx64", dependent_resource_count %u, "
             "dependent_resources %p, dependent_sub_resource_ranges %p stub!\n",
             iface, dst_buffer, dst_offset, src_buffer, src_offset,
@@ -22710,7 +22710,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT64(d3d12_co
         const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges)
 {
     cp_view_other(impl_from_ID3D12GraphicsCommandList(iface));
-    FIXME("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
+    FIXME_ONCE("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
             "src_offset %#"PRIx64", dependent_resource_count %u, "
             "dependent_resources %p, dependent_sub_resource_ranges %p stub!\n",
             iface, dst_buffer, dst_offset, src_buffer, src_offset,
@@ -22736,7 +22736,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetDepthBounds(d3d12_command_
 static void STDMETHODCALLTYPE d3d12_command_list_SetSamplePositions(d3d12_command_list_iface *iface,
         UINT sample_count, UINT pixel_count, D3D12_SAMPLE_POSITION *sample_positions)
 {
-    FIXME("iface %p, sample_count %u, pixel_count %u, sample_positions %p stub!\n",
+    if (!sample_count && !pixel_count)
+    {
+        TRACE("iface %p, resetting to default sample positions.\n", iface);
+        return;
+    }
+
+    FIXME_ONCE("iface %p, sample_count %u, pixel_count %u, sample_positions %p stub!\n",
             iface, sample_count, pixel_count, sample_positions);
 }
 
@@ -23962,7 +23968,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
 static void STDMETHODCALLTYPE d3d12_command_list_SetProtectedResourceSession(d3d12_command_list_iface *iface,
         ID3D12ProtectedResourceSession *protected_session)
 {
-    FIXME("iface %p, protected_session %p stub!\n", iface, protected_session);
+    if (!protected_session)
+    {
+        TRACE("iface %p, clearing protected resource session.\n", iface);
+        return;
+    }
+
+    FIXME_ONCE("iface %p, protected_session %p stub!\n", iface, protected_session);
 }
 
 static void vk_clear_color_value_from_d3d12(VkClearColorValue *vk_value, const D3D12_CLEAR_VALUE *d3d_value)
@@ -28782,20 +28794,20 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
 VKD3D_METHODENTRY(void) d3d12_command_queue_SetMarker(ID3D12CommandQueue *iface,
         UINT metadata, const void *data, UINT size)
 {
-    FIXME("iface %p, metadata %#x, data %p, size %u stub!\n",
+    FIXME_ONCE("iface %p, metadata %#x, data %p, size %u stub!\n",
             iface, metadata, data, size);
 }
 
 VKD3D_METHODENTRY(void) d3d12_command_queue_BeginEvent(ID3D12CommandQueue *iface,
         UINT metadata, const void *data, UINT size)
 {
-    FIXME("iface %p, metatdata %#x, data %p, size %u stub!\n",
+    FIXME_ONCE("iface %p, metadata %#x, data %p, size %u stub!\n",
             iface, metadata, data, size);
 }
 
 VKD3D_METHODENTRY(void) d3d12_command_queue_EndEvent(ID3D12CommandQueue *iface)
 {
-    FIXME("iface %p stub!\n", iface);
+    FIXME_ONCE("iface %p stub!\n", iface);
 }
 
 VKD3D_METHODENTRY(HRESULT) d3d12_command_queue_Signal(ID3D12CommandQueue *iface,
@@ -28884,7 +28896,7 @@ VKD3D_METHODENTRY(HRESULT) d3d12_command_queue_GetClockCalibration(ID3D12Command
 
     if (!(device->device_info.time_domains & VKD3D_TIME_DOMAIN_DEVICE))
     {
-        FIXME("Calibrated timestamps not supported by device.\n");
+        FIXME_ONCE("Calibrated timestamps not supported by device.\n");
         *gpu_timestamp = 0;
         *cpu_timestamp = 0;
         return S_OK;
