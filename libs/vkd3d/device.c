@@ -1091,14 +1091,233 @@ static bool d3d12_device_determine_additional_shading_rates_supported(struct d3d
     return additional_shading_rates_supported == ARRAY_SIZE(additional_shading_rates);
 }
 
+static bool vkd3d_physical_device_supports_required_subgroup_size_for_stage(
+        const struct vkd3d_physical_device_info *info, VkShaderStageFlagBits stage)
+{
+    if (info->vulkan_1_3_properties.minSubgroupSize ==
+            info->vulkan_1_3_properties.maxSubgroupSize)
+        return true;
+
+    return (info->vulkan_1_3_properties.requiredSubgroupSizeStages & stage) != 0;
+}
+
 bool d3d12_device_supports_required_subgroup_size_for_stage(
         struct d3d12_device *device, VkShaderStageFlagBits stage)
 {
-    if (device->device_info.vulkan_1_3_properties.minSubgroupSize ==
-            device->device_info.vulkan_1_3_properties.maxSubgroupSize)
-        return true;
+    return vkd3d_physical_device_supports_required_subgroup_size_for_stage(&device->device_info, stage);
+}
 
-    return (device->device_info.vulkan_1_3_properties.requiredSubgroupSizeStages & stage) != 0;
+static D3D_SHADER_MODEL vkd3d_parse_shader_model_override(const char *sm_string)
+{
+    unsigned int i;
+
+    static const struct
+    {
+        const char *string;
+        D3D_SHADER_MODEL shader_model;
+    }
+    shader_models[] =
+    {
+        { "5_1", D3D_SHADER_MODEL_5_1 },
+        { "6_0", D3D_SHADER_MODEL_6_0 },
+        { "6_1", D3D_SHADER_MODEL_6_1 },
+        { "6_2", D3D_SHADER_MODEL_6_2 },
+        { "6_3", D3D_SHADER_MODEL_6_3 },
+        { "6_4", D3D_SHADER_MODEL_6_4 },
+        { "6_5", D3D_SHADER_MODEL_6_5 },
+        { "6_6", D3D_SHADER_MODEL_6_6 },
+        { "6_7", D3D_SHADER_MODEL_6_7 },
+        { "6_8", D3D_SHADER_MODEL_6_8 },
+        { "6_9", D3D_SHADER_MODEL_6_9 },
+    };
+
+    for (i = 0; i < ARRAY_SIZE(shader_models); i++)
+    {
+        if (!strcmp(sm_string, shader_models[i].string))
+            return shader_models[i].shader_model;
+    }
+
+    return (D3D_SHADER_MODEL)0;
+}
+
+static D3D_SHADER_MODEL vkd3d_physical_device_max_shader_model(
+        const struct vkd3d_physical_device_info *physical_device_info,
+        bool experimental_features)
+{
+    D3D_SHADER_MODEL max_shader_model;
+    bool denorm_behavior;
+
+    /* SHUFFLE is required to implement WaveReadLaneAt with dynamically uniform index before SPIR-V 1.5 / Vulkan 1.2. */
+    static const VkSubgroupFeatureFlags required =
+            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+            VK_SUBGROUP_FEATURE_BASIC_BIT |
+            VK_SUBGROUP_FEATURE_BALLOT_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+            VK_SUBGROUP_FEATURE_QUAD_BIT |
+            VK_SUBGROUP_FEATURE_VOTE_BIT;
+
+    static const VkSubgroupFeatureFlags required_stages =
+            VK_SHADER_STAGE_COMPUTE_BIT |
+            VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    /* We need to support modern cbuffer layout in SM 6.0, which is equivalent to array of scalars with
+     * tight packing. Either scalar block layout or the more relaxed UBO standard layout feature exposes this. */
+
+    /* Require Int16 support as well. Technically, this isn't required unless SM 6.2 native 16-bit is exposed,
+     * but in practice we need to translate min16int to proper 16-bit integers, since otherwise breakage occurs.
+     * This is non-controversial since everyone supports 16-bit ints. */
+
+    if (physical_device_info->vulkan_1_1_properties.subgroupSize < 4 ||
+            (physical_device_info->vulkan_1_1_properties.subgroupSupportedOperations & required) != required ||
+            (physical_device_info->vulkan_1_1_properties.subgroupSupportedStages & required_stages) != required_stages ||
+            (!physical_device_info->vulkan_1_2_features.scalarBlockLayout &&
+                    !physical_device_info->vulkan_1_2_features.uniformBufferStandardLayout) ||
+            !physical_device_info->features2.features.shaderInt16)
+        return D3D_SHADER_MODEL_5_1;
+
+    max_shader_model = D3D_SHADER_MODEL_6_0;
+
+    /* DXIL allows control over denorm behavior for FP32 only.
+     * shaderDenorm handling appears to work just fine on NV, despite the properties struct saying otherwise.
+     * Assume that this is just a driver oversight, since otherwise we cannot expose SM 6.2 there ... */
+    denorm_behavior = physical_device_info->vulkan_1_2_properties.denormBehaviorIndependence !=
+            VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+    if (denorm_behavior &&
+            physical_device_info->vulkan_1_2_properties.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+    {
+        denorm_behavior = physical_device_info->vulkan_1_2_properties.shaderDenormFlushToZeroFloat32 &&
+                physical_device_info->vulkan_1_2_properties.shaderDenormPreserveFloat32;
+    }
+
+    if (!denorm_behavior)
+        return max_shader_model;
+
+    max_shader_model = D3D_SHADER_MODEL_6_5;
+
+    if ((physical_device_info->compute_shader_derivatives_features_khr.computeDerivativeGroupLinear ||
+                    physical_device_info->vulkan_1_2_properties.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY) &&
+            physical_device_info->vulkan_1_2_features.shaderBufferInt64Atomics &&
+            physical_device_info->vulkan_1_2_features.shaderInt8 &&
+            vkd3d_physical_device_supports_required_subgroup_size_for_stage(
+                    physical_device_info, VK_SHADER_STAGE_COMPUTE_BIT))
+    {
+        max_shader_model = D3D_SHADER_MODEL_6_6;
+    }
+
+    if (max_shader_model == D3D_SHADER_MODEL_6_6 &&
+            ((physical_device_info->shader_maximal_reconvergence_features.shaderMaximalReconvergence &&
+                    physical_device_info->shader_quad_control_features.shaderQuadControl) ||
+                    experimental_features))
+    {
+        max_shader_model = D3D_SHADER_MODEL_6_8;
+    }
+
+    if (max_shader_model == D3D_SHADER_MODEL_6_8 &&
+            physical_device_info->opacity_micromap_features.micromap &&
+            /* For maint9 bitops which support 16-bit / 64-bit. Needed for vector version of these. */
+            physical_device_info->maintenance_9_features.maintenance9 &&
+            physical_device_info->long_vector_features.longVector &&
+            physical_device_info->long_vector_properties.maxVectorComponents >= 1024 &&
+            physical_device_info->invocation_reorder_features.rayTracingInvocationReorder)
+    {
+        max_shader_model = D3D_SHADER_MODEL_6_9;
+    }
+
+    return max_shader_model;
+}
+
+static bool vkd3d_create_info_requests_extension(
+        const struct vkd3d_device_create_info *create_info,
+        const bool *user_extension_supported, const char *extension_name)
+{
+    unsigned int i;
+
+    if (!create_info)
+        return false;
+
+    for (i = 0; i < create_info->device_extension_count; ++i)
+    {
+        if (!strcmp(create_info->device_extensions[i], extension_name))
+            return true;
+    }
+
+    for (i = 0; i < create_info->optional_device_extension_count; ++i)
+    {
+        if (user_extension_supported && user_extension_supported[i] &&
+                !strcmp(create_info->optional_device_extensions[i], extension_name))
+            return true;
+    }
+
+    return false;
+}
+
+static bool vkd3d_should_enable_rt_position_fetch(
+        const struct vkd3d_physical_device_info *info,
+        const struct vkd3d_vulkan_info *vulkan_info)
+{
+    if (!vulkan_info->KHR_ray_tracing_position_fetch ||
+            !info->ray_tracing_position_fetch_features.rayTracingPositionFetch)
+        return false;
+
+    /* Standard D3D12 (DXR 1.0/1.1 and SM 6.0-6.9) has no triangle position
+     * fetch opcode; dxil-spirv only emits SPV_KHR_ray_tracing_position_fetch
+     * for NVIDIA NVAPI's NV_EXTN_OP_RT_*TRIANGLE_OBJECT_POSITIONS intrinsics.
+     * Enabling the feature unconditionally forces drivers without free BVH
+     * vertex recovery to retain per-BLAS vertex tables and carry extra hit
+     * state in every ray-tracing shader. */
+    return info->properties2.properties.vendorID == VKD3D_VENDOR_ID_NVIDIA;
+}
+
+static bool vkd3d_should_enable_rt_invocation_reorder(
+        const struct vkd3d_physical_device_info *info,
+        const struct vkd3d_vulkan_info *vulkan_info,
+        bool experimental_features, D3D_SHADER_MODEL sm_override)
+{
+    if (!vulkan_info->EXT_ray_tracing_invocation_reorder ||
+            !info->invocation_reorder_features.rayTracingInvocationReorder)
+        return false;
+
+    /* VK_EXT_ray_tracing_invocation_reorder is only consumed by SM 6.9
+     * HitObject / Shader Execution Reordering shaders and Options22 queries.
+     * Leave it disabled whenever SM 6.9 will not be exposed so drivers do
+     * not pay for unused hit-object tracking or vertex-table retention. */
+    if (sm_override)
+        return sm_override >= D3D_SHADER_MODEL_6_9;
+
+    return vkd3d_physical_device_max_shader_model(info, experimental_features) >= D3D_SHADER_MODEL_6_9;
+}
+
+static void vkd3d_prune_unused_rt_extensions(
+        struct vkd3d_physical_device_info *physical_device_info,
+        struct vkd3d_vulkan_info *vulkan_info,
+        const struct vkd3d_device_create_info *create_info,
+        const bool *user_extension_supported,
+        bool experimental_features, D3D_SHADER_MODEL sm_override)
+{
+    if (vulkan_info->KHR_ray_tracing_position_fetch &&
+            !vkd3d_create_info_requests_extension(create_info, user_extension_supported,
+                    VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME) &&
+            !vkd3d_should_enable_rt_position_fetch(physical_device_info, vulkan_info))
+    {
+        INFO("Disabling unused VK_KHR_ray_tracing_position_fetch.\n");
+        vulkan_info->KHR_ray_tracing_position_fetch = false;
+        physical_device_info->ray_tracing_position_fetch_features.rayTracingPositionFetch = VK_FALSE;
+        vk_remove_struct(&physical_device_info->features2,
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR);
+    }
+
+    if (vulkan_info->EXT_ray_tracing_invocation_reorder &&
+            !vkd3d_create_info_requests_extension(create_info, user_extension_supported,
+                    VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME) &&
+            !vkd3d_should_enable_rt_invocation_reorder(physical_device_info, vulkan_info,
+                    experimental_features, sm_override))
+    {
+        INFO("Disabling unused VK_EXT_ray_tracing_invocation_reorder.\n");
+        vulkan_info->EXT_ray_tracing_invocation_reorder = false;
+        physical_device_info->invocation_reorder_features.rayTracingInvocationReorder = VK_FALSE;
+        vk_remove_struct(&physical_device_info->features2,
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT);
+    }
 }
 
 static void vkd3d_physical_device_info_init_maint9(struct vkd3d_physical_device_info *info, struct d3d12_device *device)
@@ -2542,6 +2761,7 @@ static bool vkd3d_supports_minimum_coopmat_caps(struct d3d12_device *device)
 
 static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         const struct vkd3d_device_create_info *create_info,
+        const bool *user_extension_supported,
         struct vkd3d_physical_device_info *physical_device_info)
 {
     const struct vkd3d_vk_instance_procs *vk_procs = &device->vkd3d_instance->vk_procs;
@@ -2779,6 +2999,18 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
 
     if (physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixConversions)
         vulkan_info->NV_cooperative_matrix2 = false;
+
+    {
+        D3D_SHADER_MODEL sm_override = (D3D_SHADER_MODEL)0;
+        char sm_string[VKD3D_PATH_MAX];
+
+        if (vkd3d_get_env_var("VKD3D_SHADER_MODEL", sm_string, sizeof(sm_string)))
+            sm_override = vkd3d_parse_shader_model_override(sm_string);
+
+        vkd3d_prune_unused_rt_extensions(physical_device_info, vulkan_info,
+                create_info, user_extension_supported,
+                VKD3D_CONFIG_FLAG_IS_SET(ENABLE_EXPERIMENTAL_FEATURES), sm_override);
+    }
 
     return S_OK;
 }
@@ -3318,7 +3550,7 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
     vkd3d_physical_device_info_init(&device->device_info, device);
     vkd3d_physical_device_info_apply_workarounds(&device->device_info, device);
 
-    if (FAILED(hr = vkd3d_init_device_caps(device, create_info, &device->device_info)))
+    if (FAILED(hr = vkd3d_init_device_caps(device, create_info, user_extension_supported, &device->device_info)))
     {
         vkd3d_free(user_extension_supported);
         return hr;
@@ -10037,42 +10269,13 @@ static void d3d12_device_caps_init_feature_level(struct d3d12_device *device)
 
 static void d3d12_device_caps_shader_model_override(struct d3d12_device *device)
 {
-    D3D_SHADER_MODEL sm_override = (D3D_SHADER_MODEL)0;
+    D3D_SHADER_MODEL sm_override;
     char sm_string[VKD3D_PATH_MAX];
-    unsigned int i;
-
-    static const struct
-    {
-        const char *string;
-        D3D_SHADER_MODEL shader_model;
-    }
-    shader_models[] =
-    {
-        { "5_1", D3D_SHADER_MODEL_5_1 },
-        { "6_0", D3D_SHADER_MODEL_6_0 },
-        { "6_1", D3D_SHADER_MODEL_6_1 },
-        { "6_2", D3D_SHADER_MODEL_6_2 },
-        { "6_3", D3D_SHADER_MODEL_6_3 },
-        { "6_4", D3D_SHADER_MODEL_6_4 },
-        { "6_5", D3D_SHADER_MODEL_6_5 },
-        { "6_6", D3D_SHADER_MODEL_6_6 },
-        { "6_7", D3D_SHADER_MODEL_6_7 },
-        { "6_8", D3D_SHADER_MODEL_6_8 },
-        { "6_9", D3D_SHADER_MODEL_6_9 },
-    };
 
     if (!vkd3d_get_env_var("VKD3D_SHADER_MODEL", sm_string, sizeof(sm_string)))
         return;
 
-    for (i = 0; i < ARRAY_SIZE(shader_models); i++)
-    {
-        if (!strcmp(sm_string, shader_models[i].string))
-        {
-            sm_override = shader_models[i].shader_model;
-            break;
-        }
-    }
-
+    sm_override = vkd3d_parse_shader_model_override(sm_string);
     if (!sm_override)
     {
         WARN("Unrecognized shader model %s.\n", sm_string);
@@ -10086,211 +10289,37 @@ static void d3d12_device_caps_shader_model_override(struct d3d12_device *device)
 
 static void d3d12_device_caps_init_shader_model(struct d3d12_device *device)
 {
-    const struct vkd3d_physical_device_info *physical_device_info = &device->device_info;
-    bool denorm_behavior;
+    D3D_SHADER_MODEL max_shader_model;
 
-    /* SHUFFLE is required to implement WaveReadLaneAt with dynamically uniform index before SPIR-V 1.5 / Vulkan 1.2. */
-    static const VkSubgroupFeatureFlags required =
-            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
-            VK_SUBGROUP_FEATURE_BASIC_BIT |
-            VK_SUBGROUP_FEATURE_BALLOT_BIT |
-            VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
-            VK_SUBGROUP_FEATURE_QUAD_BIT |
-            VK_SUBGROUP_FEATURE_VOTE_BIT;
+    max_shader_model = vkd3d_physical_device_max_shader_model(&device->device_info,
+            VKD3D_CONFIG_FLAG_IS_SET(ENABLE_EXPERIMENTAL_FEATURES));
+    device->d3d12_caps.max_shader_model = max_shader_model;
 
-    static const VkSubgroupFeatureFlags required_stages =
-            VK_SHADER_STAGE_COMPUTE_BIT |
-            VK_SHADER_STAGE_FRAGMENT_BIT;
-
-    /* We need to support modern cbuffer layout in SM 6.0, which is equivalent to array of scalars with
-     * tight packing. Either scalar block layout or the more relaxed UBO standard layout feature exposes this. */
-
-    /* Require Int16 support as well. Technically, this isn't required unless SM 6.2 native 16-bit is exposed,
-     * but in practice we need to translate min16int to proper 16-bit integers, since otherwise breakage occurs.
-     * This is non-controversial since everyone supports 16-bit ints. */
-
-    if (physical_device_info->vulkan_1_1_properties.subgroupSize >= 4 &&
-        (physical_device_info->vulkan_1_1_properties.subgroupSupportedOperations & required) == required &&
-        (physical_device_info->vulkan_1_1_properties.subgroupSupportedStages & required_stages) == required_stages &&
-        (physical_device_info->vulkan_1_2_features.scalarBlockLayout || physical_device_info->vulkan_1_2_features.uniformBufferStandardLayout) &&
-        physical_device_info->features2.features.shaderInt16)
+    if (max_shader_model == D3D_SHADER_MODEL_5_1)
     {
-        /* From testing on native Polaris drivers, AMD expose SM 6.5, even if lots of features are not supported.
-         * This is a good hint that shader model versions are not tied to features which have caps bits.
-         * Only consider required features here. */
-
-        /* SM 6.0 adds:
-         * https://github.com/microsoft/DirectXShaderCompiler/wiki/Shader-Model-6.0
-         * WaveOps, int64 (optional)
-         */
-        device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_0;
-        TRACE("Enabling support for SM 6.0.\n");
-
-        /* SM 6.1 adds:
-         * https://github.com/microsoft/DirectXShaderCompiler/wiki/Shader-Model-6.1
-         * SV_ViewID (VK_KHR_multiview?), SV_Barycentrics
-         */
-
-        /* SM 6.2 adds:
-         * https://github.com/microsoft/DirectXShaderCompiler/wiki/Shader-Model-6.2
-         * FP16, Denorm modes (float controls extension)
-         */
-
-        /* DXIL allows control over denorm behavior for FP32 only.
-         * shaderDenorm handling appears to work just fine on NV, despite the properties struct saying otherwise.
-         * Assume that this is just a driver oversight, since otherwise we cannot expose SM 6.2 there ... */
-        denorm_behavior = device->device_info.vulkan_1_2_properties.denormBehaviorIndependence !=
-                VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
-        if (denorm_behavior)
-        {
-            if (device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY)
-            {
-                denorm_behavior = device->device_info.vulkan_1_2_properties.shaderDenormFlushToZeroFloat32 &&
-                        device->device_info.vulkan_1_2_properties.shaderDenormPreserveFloat32;
-            }
-        }
-
-        if (denorm_behavior)
-        {
-            device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_2;
-            TRACE("Enabling support for SM 6.2.\n");
-        }
-
-        /* SM 6.3 adds:
-         * https://github.com/microsoft/DirectXShaderCompiler/wiki/Shader-Model-6.3
-         * Ray tracing (lib_6_3 multi entry point targets).
-         */
-        if (device->d3d12_caps.max_shader_model == D3D_SHADER_MODEL_6_2)
-        {
-            /* SPIR-V 1.4 is required for lib_6_3 since that is required for RT. */
-            device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_3;
-            TRACE("Enabling support for SM 6.3.\n");
-        }
-
-        /* SM 6.4 adds:
-         * https://github.com/microsoft/DirectXShaderCompiler/wiki/Shader-Model-6.4
-         * Integer dot products (8-bit)
-         * Mixed FP16 dot products
-         * Variable rate shading
-         * Library subobjects
-         */
-
-        /* SM 6.5 adds:
-         * https://github.com/microsoft/DirectXShaderCompiler/wiki/Shader-Model-6.5
-         * DXR 1.1, Sampler feedback, Mesh shaders, Amplification shaders, more wave ops.
-         */
-        if (device->d3d12_caps.max_shader_model == D3D_SHADER_MODEL_6_3)
-        {
-            /* Nothing in SM 6.4 requires special support (except for VRS which is optional).
-             * The rest is just shader arithmetic intrinsics and reflection. */
-            /* The only required features in SM 6.5 are WaveMulti and WaveMultiPrefix wave ops
-             * which map directly to normal wave operations. */
-            device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_5;
-            TRACE("Enabling support for SM 6.5.\n");
-        }
-
-        /* Required features:
-         * - ComputeShader derivatives (linear only, dxil-spirv can synthesize Quad).
-         *   NV Pascal does not support this, despite their D3D12 driver exposing it.
-         *   Use a fallback path on NV proprietary since UE5 started relying on SM 6.6 to work.
-         *   Current use of SM 6.6 compute shader derivatives in the wild is trivial,
-         *   so this should be alright.
-         * - 64-bit atomics. Only buffer atomics are required for SM 6.6.
-         * - Strict IsHelperInvocation(). The emulated path might have some edge cases here,
-         *   no reason not to require it.
-         * - 8-bit integers. Widely supported, even on older targets. Can be emulated if need be.
-         * - WaveSize attribute, requiredSubgroupSizeStages + FullSubgroups feature is required.
-         *   If minSize == maxSize, we are trivially guaranteed the desired wave size anyways.
-         * - RayPayload attribute (purely metadata in DXIL land, irrelevant for us).
-         */
-        if (device->d3d12_caps.max_shader_model == D3D_SHADER_MODEL_6_5 &&
-                (device->device_info.compute_shader_derivatives_features_khr.computeDerivativeGroupLinear ||
-                        device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY) &&
-                device->device_info.vulkan_1_2_features.shaderBufferInt64Atomics &&
-                device->device_info.vulkan_1_2_features.shaderInt8 &&
-                d3d12_device_supports_required_subgroup_size_for_stage(device, VK_SHADER_STAGE_COMPUTE_BIT))
-        {
-            INFO("Enabling support for SM 6.6.\n");
-            if (!device->device_info.compute_shader_derivatives_features_khr.computeDerivativeGroupLinear)
-                WARN("Enabling SM 6.6 on pre-Turing NVIDIA despite lack of native compute shader derivatives.\n");
-            device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_6;
-        }
-
-        /* SM 6.7 adds:
-         * - QuadAny / All (required)
-         *   - This can be implemented directly with quad shuffles.
-         *   - In both D3D12 docs and on real implementations, undefined behavior happens when inactive lanes are used.
-         * - Helper lanes in wave ops (required)
-         *   - Vulkan by default says that helper lanes participate, but they may not participate in any non-quad operation.
-         *     KHR_shader_maximal_reconvergence is needed to guarantee this behaviour.
-         * - Programmable offsets (AdvancedTextureOps)
-         *   - maintenance8 enables this.
-         *   - It's optional and depends on castable texture formats either way.
-         *   - We can enable it through app-opt if there is a real need for it.
-         * - MSAA UAV (separate feature)
-         *   - Trivial Vulkan catch-up
-         * - SampleCmpLevel (AdvancedTextureOps)
-         *   - Trivial Vulkan catch-up
-         * - Raw Gather (AdvancedTextureOps)
-         *   - Looks scary, but the view format must be R16, R32 or R32G32_UINT, which makes it trivial.
-         *   - It behaves exactly like you're doing GatherRed or bitcast(GatherRed, GatherGreen).
-         *   - Tested against RGBA8, and it does *not* reinterpret RGBA8 to R32 in the shader.
-         * - Integer sampling (AdvancedTextureOps)
-         *   - Trivial Vulkan catch-up. Requires implementing border colors as well.
-         */
-        if (device->d3d12_caps.max_shader_model == D3D_SHADER_MODEL_6_6 && ((
-                device->device_info.shader_maximal_reconvergence_features.shaderMaximalReconvergence &&
-                device->device_info.shader_quad_control_features.shaderQuadControl) ||
-                VKD3D_CONFIG_FLAG_IS_SET(ENABLE_EXPERIMENTAL_FEATURES)))
-        {
-            /* Helper lanes in wave ops behavior appears to work as intended on NV and RADV.
-             * Technically needs an extension to *guarantee* this behavior however ... */
-            INFO("Enabling support for SM 6.7.\n");
-            device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_7;
-        }
-
-        /* SM6.8 adds:
-         * - SV_StartInstanceLocation / SV_StartVertexLocation (required)
-         *   - Trivially maps to BaseVertex and BaseInstance, respectively
-         * - WaveSizeRange (required)
-         *   - Completely replaces WaveSize at the DXIL level
-         *   - Specifies a range of subgroup sizes that the shader can operate
-         *     with, as well as a preferred subgroup size.
-         * - Expanded Comparison Sampling
-         *   - Basically Grad/Bias operands for Dref instructions
-         * - Work graphs
-         *   - uhh...
-         */
-        if (device->d3d12_caps.max_shader_model == D3D_SHADER_MODEL_6_7)
-        {
-            INFO("Enabling support for SM 6.8.\n");
-            device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_8;
-        }
-
-        /* SM6.9 adds:
-         * - RayQuery micromap flags
-         * - General vector support (SPIR-V 1.0 already supports that)
-         * - Long vector (hnnnnng)
-         * - Shader Execution Reordering
-         * - 16/64-bit is{inf,nan,normal} etc
-         */
-        if (device->d3d12_caps.max_shader_model == D3D_SHADER_MODEL_6_8 &&
-            device->device_info.opacity_micromap_features.micromap &&
-            /* For maint9 bitops which support 16-bit / 64-bit. Needed for vector version of these. */
-            device->device_info.maintenance_9_features.maintenance9 &&
-            device->device_info.long_vector_features.longVector &&
-            device->device_info.long_vector_properties.maxVectorComponents >= 1024 &&
-            device->device_info.invocation_reorder_features.rayTracingInvocationReorder)
-        {
-            INFO("Enabling experimental support for SM 6.9.\n");
-            device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_9;
-        }
-    }
-    else
-    {
-        device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_5_1;
         TRACE("Enabling support for SM 5.1.\n");
+        return;
     }
+
+    TRACE("Enabling support for SM 6.0.\n");
+    if (max_shader_model >= D3D_SHADER_MODEL_6_2)
+        TRACE("Enabling support for SM 6.2.\n");
+    if (max_shader_model >= D3D_SHADER_MODEL_6_3)
+        TRACE("Enabling support for SM 6.3.\n");
+    if (max_shader_model >= D3D_SHADER_MODEL_6_5)
+        TRACE("Enabling support for SM 6.5.\n");
+    if (max_shader_model >= D3D_SHADER_MODEL_6_6)
+    {
+        INFO("Enabling support for SM 6.6.\n");
+        if (!device->device_info.compute_shader_derivatives_features_khr.computeDerivativeGroupLinear)
+            WARN("Enabling SM 6.6 on pre-Turing NVIDIA despite lack of native compute shader derivatives.\n");
+    }
+    if (max_shader_model >= D3D_SHADER_MODEL_6_7)
+        INFO("Enabling support for SM 6.7.\n");
+    if (max_shader_model >= D3D_SHADER_MODEL_6_8)
+        INFO("Enabling support for SM 6.8.\n");
+    if (max_shader_model >= D3D_SHADER_MODEL_6_9)
+        INFO("Enabling experimental support for SM 6.9.\n");
 }
 
 static void d3d12_device_caps_override(struct d3d12_device *device)
