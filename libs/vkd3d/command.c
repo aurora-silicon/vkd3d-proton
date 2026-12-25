@@ -20814,10 +20814,15 @@ static void d3d12_command_list_clear_signature_state(
             {
                 /* Null VBO */
                 uint32_t slot = arg->VertexBuffer.Slot;
+                bool stride_changed = list->dynamic_state.vertex_strides[slot] != 0;
                 list->dynamic_state.vertex_buffers[slot] = VK_NULL_HANDLE;
                 list->dynamic_state.vertex_strides[slot] = 0;
                 list->dynamic_state.vertex_offsets[slot] = 0;
                 list->dynamic_state.vertex_sizes[slot] = 0;
+                list->dynamic_state.dirty_vbos |= 1u << slot;
+                list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+                if (stride_changed && !(list->dynamic_state.active_flags & VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE))
+                    d3d12_command_list_invalidate_current_pipeline(list, false);
                 break;
             }
 
@@ -20858,11 +20863,108 @@ static void d3d12_command_list_clear_signature_state(
     }
 }
 
+static void d3d12_command_list_invalidate_dgc_push_data(
+        struct d3d12_command_list *list,
+        struct vkd3d_pipeline_bindings *bindings)
+{
+    if (!bindings->root_signature)
+        return;
+
+    if (bindings->root_signature->descriptor_table_count)
+        bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
+
+    bindings->root_descriptor_dirty_mask |=
+            bindings->root_signature->root_descriptor_raw_va_mask;
+
+    if (vkd3d_descriptor_debug_active_instruction_qa_checks())
+        bindings->root_descriptor_dirty_mask = UINT64_MAX;
+
+    bindings->root_constant_dirty_mask = bindings->root_signature->root_constant_mask;
+
+    if (list->descriptor_heap.buffers.resource.heap &&
+            bindings->root_signature->heap.redzone_style == VKD3D_ROOT_SIGNATURE_HEAP_REDZONE_STYLE_INLINE)
+        bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_INLINE_REDZONE;
+}
+
+static void d3d12_command_list_invalidate_dgc_state(
+        struct d3d12_command_list *list,
+        const struct d3d12_command_signature *signature)
+{
+    struct vkd3d_pipeline_bindings *bindings, *sibling_bindings;
+    bool invalidates_push_data = false;
+    bool invalidates_vbo = false;
+    bool invalidates_ibo = false;
+    unsigned int i;
+
+    /* Per VK_EXT_device_generated_commands ("Indirect Execution State Invalidation"),
+     * vkCmdExecuteGeneratedCommandsEXT only leaves command buffer state undefined for
+     * the token types present in the indirect commands layout. vkd3d-proton never emits
+     * VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT, so bound pipelines, descriptor
+     * sets, push descriptors, static samplers, and untouched dynamic state remain valid. */
+    for (i = 0; i < signature->desc.NumArgumentDescs; i++)
+    {
+        switch (signature->desc.pArgumentDescs[i].Type)
+        {
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+                invalidates_push_data = true;
+                break;
+
+            case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+                invalidates_vbo = true;
+                break;
+
+            case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
+                invalidates_ibo = true;
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    if (invalidates_push_data)
+    {
+        if (signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
+        {
+            bindings = &list->compute_bindings;
+            sibling_bindings = &list->graphics_bindings;
+        }
+        else
+        {
+            bindings = &list->graphics_bindings;
+            sibling_bindings = &list->compute_bindings;
+        }
+
+        d3d12_command_list_invalidate_dgc_push_data(list, bindings);
+        d3d12_command_list_invalidate_dgc_push_data(list, sibling_bindings);
+    }
+
+    if (invalidates_vbo)
+    {
+        list->dynamic_state.dirty_vbos = ~0u;
+        list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+    }
+
+    if (invalidates_ibo)
+        list->index_buffer.is_dirty = true;
+}
+
 static HRESULT d3d12_command_signature_allocate_stream_memory_for_list(
         struct d3d12_command_list *list,
         struct d3d12_command_signature *signature,
         uint32_t max_command_count,
         struct vkd3d_scratch_allocation *allocation);
+
+static HRESULT d3d12_command_signature_query_preprocess_memory_requirements(
+        struct d3d12_command_list *list,
+        struct d3d12_command_signature *signature, VkPipeline render_pipeline,
+        bool explicit_preprocess,
+        uint32_t max_command_count,
+        VkMemoryRequirements *memory_requirements);
 
 static HRESULT d3d12_command_signature_allocate_preprocess_memory_for_list(
         struct d3d12_command_list *list,
@@ -20899,14 +21001,18 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
     bool old_predication_enabled_on_command_buffer;
     struct vkd3d_execute_indirect_args patch_args;
     VkGeneratedCommandsInfoEXT generated_ext;
+    VkMemoryRequirements preprocess_req;
     VkCommandBuffer vk_patch_cmd_buffer;
     bool require_custom_predication;
     VkPipeline current_pipeline;
+    VkPipeline probe_pipeline;
     VkDependencyInfo dep_info;
     VkMemoryBarrier2 barrier;
     bool restart_predication;
     bool explicit_preprocess;
+    bool preprocess_is_zero;
     bool require_ibo_update;
+    bool may_require_patch;
     bool require_patch;
     const char *tag;
     unsigned int i;
@@ -20915,7 +21021,15 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
     require_custom_predication = false;
     restart_predication = false;
     explicit_preprocess = false;
+    preprocess_is_zero = false;
+    probe_pipeline = VK_NULL_HANDLE;
     old_predication_enabled_on_command_buffer = false;
+
+    memset(&patch_args, 0, sizeof(patch_args));
+    patch_args.debug_tag = 0; /* Modify to non-zero value as desired when debugging. */
+    may_require_patch = dgc_mode == VKD3D_DGC_MODE_APPLICATION_CALL &&
+            ((signature->state_template.dgc.stride != signature->desc.ByteStride && max_command_count > 1) ||
+             patch_args.debug_tag);
 
     if (list->predication.va)
     {
@@ -20965,6 +21079,46 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
     /* If we have custom predication, we would need to introduce a barrier to synchronize with the
      * new indirect count, which is not desirable. */
 
+    if (dgc_mode == VKD3D_DGC_MODE_APPLICATION_CALL && !require_custom_predication &&
+            signature->state_template.dgc.layout_preprocess &&
+            list->state && list->state->pipeline_type == signature->pipeline_type)
+    {
+        probe_pipeline = list->current_pipeline;
+        if (!probe_pipeline)
+        {
+            if (signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
+            {
+                probe_pipeline = list->state->compute.vk_pipeline;
+            }
+            else if ((!list->state->graphics.multiview.dynamic_mask || list->dynamic_state.view_mask != 0) &&
+                    !(list->dynamic_state.vk_primitive_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST &&
+                      (list->state->graphics.stage_flags &
+                       (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) ==
+                      VK_SHADER_STAGE_VERTEX_BIT))
+            {
+                uint32_t probe_active_flags;
+
+                if (!(probe_pipeline = d3d12_pipeline_state_get_pipeline(list->state,
+                        &list->dynamic_state, list->dsv.format, &probe_active_flags)))
+                {
+                    probe_pipeline = d3d12_pipeline_state_get_or_create_pipeline(list->state,
+                            &list->dynamic_state, list->dsv.format, &probe_active_flags);
+                }
+            }
+        }
+
+        if (probe_pipeline &&
+                SUCCEEDED(d3d12_command_signature_query_preprocess_memory_requirements(
+                        list, signature, probe_pipeline, true, max_command_count, &preprocess_req)) &&
+                preprocess_req.size == 0 &&
+                SUCCEEDED(d3d12_command_signature_query_preprocess_memory_requirements(
+                        list, signature, probe_pipeline, false, max_command_count, &preprocess_req)) &&
+                preprocess_req.size == 0)
+        {
+            preprocess_is_zero = true;
+        }
+    }
+
     if (dgc_mode == VKD3D_DGC_MODE_PREPROCESS_ONLY)
     {
         explicit_preprocess = true;
@@ -20976,17 +21130,30 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
     else if (!require_custom_predication && list->dgc_batch.draws_count == 0 &&
             signature->state_template.dgc.layout_preprocess)
     {
-        /* If driver can take advantage of preprocess, we can consider preprocessing explicitly if we can hoist it.
-         * If we had indirect barriers earlier in the frame, now might be a good time to split. */
-        d3d12_command_list_consider_new_sequence(list);
-        if (list->cmd.vk_command_buffer != list->cmd.vk_post_indirect_barrier_commands)
-            explicit_preprocess = true;
+        if (!preprocess_is_zero)
+        {
+            /* If driver can take advantage of preprocess, we can consider preprocessing explicitly if we can hoist it.
+             * If we had indirect barriers earlier in the frame, now might be a good time to split. */
+            d3d12_command_list_consider_new_sequence(list);
+            if (list->cmd.vk_command_buffer != list->cmd.vk_post_indirect_barrier_commands)
+                explicit_preprocess = true;
+        }
+        else if (may_require_patch)
+        {
+            /* Even when preprocess needs zero scratch memory, indirect stream patching can still
+             * hoist into the post-indirect command buffer when splitting a sequence. */
+            d3d12_command_list_consider_new_sequence(list);
+        }
     }
 
     /* Don't try to batch if we have predication since it's just needless complexity.
-     * Don't do this on tilers since we'll be introducing more technically unnecessary render pass flushes. */
+     * Don't do this on tilers since we'll be introducing more technically unnecessary render pass flushes,
+     * and skip batching when the driver requires zero preprocess memory (inline execution avoids a
+     * no-op preprocess pass and preprocess->indirect barrier). */
     if (!list->predication.va && dgc_mode == VKD3D_DGC_MODE_APPLICATION_CALL &&
+        !preprocess_is_zero &&
         !list->device->workarounds.tiler_suspend_resume &&
+        !list->device->workarounds.tiler_renderpass_barriers &&
         !explicit_preprocess && list->state && list->state->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE)
     {
         /* FIXME: Will not work if doing indirect breadcrumb trace, but that's not merged. */
@@ -21034,12 +21201,9 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
 
     current_pipeline = list->current_pipeline;
 
-    memset(&patch_args, 0, sizeof(patch_args));
-    patch_args.debug_tag = 0; /* Modify to non-zero value as desired when debugging. */
-
     /* If everything regarding alignment works out, we can just reuse the app indirect buffer instead. */
     require_ibo_update = false;
-    require_patch = false;
+    require_patch = may_require_patch;
 
     /* Bind IBO. If we always update the IBO indirectly, do not validate the index buffer here.
      * We can render fine even with a NULL IBO bound. */
@@ -21051,15 +21215,6 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
             break;
         }
     }
-
-    if ((signature->state_template.dgc.stride != signature->desc.ByteStride && max_command_count > 1) ||
-            patch_args.debug_tag)
-    {
-        require_patch = true;
-    }
-
-    if (dgc_mode != VKD3D_DGC_MODE_APPLICATION_CALL)
-        require_patch = false;
 
     if (require_patch)
     {
@@ -21176,9 +21331,14 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
         return;
     }
 
+    memset(&preprocess_allocation, 0, sizeof(preprocess_allocation));
     if (!preprocess_va)
     {
-        if (FAILED(hr = d3d12_command_signature_allocate_preprocess_memory_for_list(
+        if (preprocess_is_zero && !explicit_preprocess && current_pipeline == probe_pipeline)
+        {
+            preprocess_size = 0;
+        }
+        else if (FAILED(hr = d3d12_command_signature_allocate_preprocess_memory_for_list(
                 list, signature, current_pipeline, explicit_preprocess,
                 max_command_count, &preprocess_allocation, &preprocess_size)))
         {
@@ -21279,11 +21439,7 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
     d3d12_command_list_debug_mark_end_region(list);
 
     d3d12_command_list_clear_signature_state(list, signature);
-
-    /* Spec mentions that all state related to the bind point is undefined after this, so
-     * invalidate all state. Unclear exactly which state is invalidated though ...
-     * Treat it as a meta shader. We need to nuke all state after running execute generated commands. */
-    d3d12_command_list_invalidate_all_state(list);
+    d3d12_command_list_invalidate_dgc_state(list, signature);
 
     if (restart_predication)
     {
@@ -21395,7 +21551,9 @@ void d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list)
         d3d12_command_list_debug_mark_end_region(list);
     }
 
-    d3d12_command_list_mark_uav_active_all(list);
+    d3d12_command_list_mark_uav_active_stages(list,
+            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
     list->dgc_batch.draws_count = 0;
 
     /* Restore state. */
@@ -21469,13 +21627,28 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
 
     if (sig_impl->requires_state_template)
     {
-        if (!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE))
-            d3d12_command_list_flush_pending_uav_dst_barrier(list, ~0ull);
-        d3d12_command_list_execute_indirect_state_template_dgc(list, sig_impl,
-                max_command_count,
-                arg_impl, arg_buffer_offset,
-                count_impl, count_buffer_offset, VKD3D_DGC_MODE_APPLICATION_CALL, 0, 0);
-        d3d12_command_list_mark_uav_active_all(list);
+        if (sig_impl->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
+        {
+            d3d12_command_list_execute_indirect_state_template_dgc(list, sig_impl,
+                    max_command_count,
+                    arg_impl, arg_buffer_offset,
+                    count_impl, count_buffer_offset, VKD3D_DGC_MODE_APPLICATION_CALL, 0, 0);
+            d3d12_command_list_mark_uav_active_stages(list, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        }
+        else
+        {
+            if (!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE))
+                d3d12_command_list_flush_pending_uav_dst_barrier(list,
+                        VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+            d3d12_command_list_execute_indirect_state_template_dgc(list, sig_impl,
+                    max_command_count,
+                    arg_impl, arg_buffer_offset,
+                    count_impl, count_buffer_offset, VKD3D_DGC_MODE_APPLICATION_CALL, 0, 0);
+            d3d12_command_list_mark_uav_active_stages(list,
+                    VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+        }
         VKD3D_BREADCRUMB_COMMAND(EXECUTE_INDIRECT_TEMPLATE);
         return;
     }
@@ -30261,17 +30434,23 @@ static HRESULT d3d12_command_signature_allocate_stream_memory_for_list(
     return S_OK;
 }
 
-static HRESULT d3d12_command_signature_allocate_preprocess_memory_for_list(
+static HRESULT d3d12_command_signature_query_preprocess_memory_requirements(
         struct d3d12_command_list *list,
         struct d3d12_command_signature *signature, VkPipeline render_pipeline, bool explicit_preprocess,
-        uint32_t max_command_count,
-        struct vkd3d_scratch_allocation *allocation, VkDeviceSize *size)
+        uint32_t max_command_count, VkMemoryRequirements *memory_requirements)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkGeneratedCommandsMemoryRequirementsInfoEXT info;
     VkGeneratedCommandsPipelineInfoEXT pipeline_info;
     VkMemoryRequirements2 memory_info;
-    uint32_t alignment;
+
+    if (max_command_count > list->device->device_info.device_generated_commands_properties.maxIndirectSequenceCount)
+    {
+        FIXME("max_command_count %u exceeds device limit %u.\n",
+                max_command_count,
+                list->device->device_info.device_generated_commands_properties.maxIndirectSequenceCount);
+        return E_NOTIMPL;
+    }
 
     memory_info.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
     memory_info.pNext = NULL;
@@ -30288,27 +30467,44 @@ static HRESULT d3d12_command_signature_allocate_preprocess_memory_for_list(
             signature->state_template.dgc.layout_preprocess :
             signature->state_template.dgc.layout_implicit;
 
-    if (max_command_count > list->device->device_info.device_generated_commands_properties.maxIndirectSequenceCount)
+    VK_CALL(vkGetGeneratedCommandsMemoryRequirementsEXT(list->device->vk_device, &info, &memory_info));
+    *memory_requirements = memory_info.memoryRequirements;
+    return S_OK;
+}
+
+static HRESULT d3d12_command_signature_allocate_preprocess_memory_for_list(
+        struct d3d12_command_list *list,
+        struct d3d12_command_signature *signature, VkPipeline render_pipeline, bool explicit_preprocess,
+        uint32_t max_command_count,
+        struct vkd3d_scratch_allocation *allocation, VkDeviceSize *size)
+{
+    VkMemoryRequirements memory_requirements;
+    uint32_t alignment;
+    HRESULT hr;
+
+    if (FAILED(hr = d3d12_command_signature_query_preprocess_memory_requirements(
+            list, signature, render_pipeline, explicit_preprocess,
+            max_command_count, &memory_requirements)))
+        return hr;
+
+    if (!memory_requirements.size)
     {
-        FIXME("max_command_count %u exceeds device limit %u.\n",
-                max_command_count,
-                list->device->device_info.device_generated_commands_properties.maxIndirectSequenceCount);
-        return E_NOTIMPL;
+        memset(allocation, 0, sizeof(*allocation));
+        *size = 0;
+        return S_OK;
     }
 
-    VK_CALL(vkGetGeneratedCommandsMemoryRequirementsEXT(list->device->vk_device, &info, &memory_info));
-
-    alignment = max(memory_info.memoryRequirements.alignment, 4);
+    alignment = max(memory_requirements.alignment, 4);
 
     if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
             VKD3D_SCRATCH_POOL_KIND_INDIRECT_PREPROCESS,
-            memory_info.memoryRequirements.size,
+            memory_requirements.size,
             alignment,
-            memory_info.memoryRequirements.memoryTypeBits, allocation))
+            memory_requirements.memoryTypeBits, allocation))
         return E_OUTOFMEMORY;
 
     /* Going to assume the memory type is okay ... It's device local after all. */
-    *size = memory_info.memoryRequirements.size;
+    *size = memory_requirements.size;
     return S_OK;
 }
 
