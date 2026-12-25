@@ -1947,21 +1947,21 @@ void test_destruction_notifier_interfaces(void)
     unsigned int i;
     HRESULT hr;
 
-    IUnknown** const tests[] =
+    const void *const tests[] =
     {
-        (IUnknown**)&command_allocator,
-        (IUnknown**)&command_list,
-        (IUnknown**)&command_queue,
-        (IUnknown**)&command_signature,
-        (IUnknown**)&descriptor_heap,
-        (IUnknown**)&device,
-        (IUnknown**)&fence,
-        (IUnknown**)&heap,
-        (IUnknown**)&pipeline,
-        (IUnknown**)&pipeline_library,
-        (IUnknown**)&query_heap,
-        (IUnknown**)&resource,
-        (IUnknown**)&root_signature,
+        &command_allocator,
+        &command_list,
+        &command_queue,
+        &command_signature,
+        &descriptor_heap,
+        &device,
+        &fence,
+        &heap,
+        &pipeline,
+        &pipeline_library,
+        &query_heap,
+        &resource,
+        &root_signature,
     };
 
     if (!(device = create_device()))
@@ -2064,8 +2064,11 @@ void test_destruction_notifier_interfaces(void)
 
     for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
-        IUnknown* iface = *tests[i];
+        IUnknown *iface;
 
+        /* The slots have different interface pointer types. Reading them
+         * through IUnknown ** can hide the store to device from the loop. */
+        memcpy(&iface, tests[i], sizeof(iface));
         vkd3d_test_set_context("Test %u", i);
 
         if (!iface)
