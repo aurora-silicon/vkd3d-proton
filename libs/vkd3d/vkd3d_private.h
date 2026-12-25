@@ -5733,6 +5733,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceFeatures2 features2;
 
     bool supports_opacity_micromap;
+    bool tile_based_renderer;
 
     /* others, for extensions that have no feature bits */
     uint32_t time_domains;  /* vkd3d_time_domain_flag */
