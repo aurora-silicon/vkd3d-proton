@@ -3325,8 +3325,7 @@ void test_deferred_barrier_graphics_pso_and_war(void)
 
     get_buffer_readback_with_command_list(query_buf, DXGI_FORMAT_UNKNOWN, &rb, context.queue, context.list);
     ts0 = get_readback_uint64(&rb, 0, 0);
-    ok(ts0 != 0, "Part 4b: ts0 is 0.
-");
+    ok(ts0 != 0, "Part 4b: ts0 is 0.\n");
     release_resource_readback(&rb);
 
     /* Part 4c: Deferred SRV -> COPY_DEST (pending write_after_read_hazard_stages)
@@ -3364,8 +3363,7 @@ void test_deferred_barrier_graphics_pso_and_war(void)
 
     get_buffer_readback_with_command_list(query_buf, DXGI_FORMAT_UNKNOWN, &rb, context.queue, context.list);
     ts0 = get_readback_uint64(&rb, 0, 0);
-    ok(ts0 != 0, "Part 4c: ts0 is 0.
-");
+    ok(ts0 != 0, "Part 4c: ts0 is 0.\n");
     release_resource_readback(&rb);
 
     ID3D12QueryHeap_Release(query_heap);
