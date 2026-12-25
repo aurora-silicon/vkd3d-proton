@@ -3565,6 +3565,14 @@ struct d3d12_command_list_sequence
     VkAccessFlags2 pending_uav_dst_rtas_src_access;
     VkAccessFlags2 pending_uav_dst_rtas_access;
     bool uav_active_rtas_read;
+    bool omitted_dgc_preprocess;
+    bool omitted_rt_pipeline_stage;
+    bool omitted_rtas_stage;
+    bool omitted_stream_output_stage;
+    bool synced_deferred_dgc_preprocess;
+    bool synced_deferred_rt_pipeline;
+    bool synced_deferred_rtas;
+    bool synced_deferred_stream_output;
 
     struct d3d12_command_list_clear_uav_tracking clear_uav;
 
@@ -6220,6 +6228,13 @@ struct d3d12_device
 #endif
     uint64_t shader_interface_key;
     uint32_t device_has_dgc_templates;
+    uint32_t device_has_rt_pipelines;
+    uint32_t device_has_rtas;
+    uint32_t device_has_stream_output;
+    uint32_t live_omitted_dgc_preprocess_cls;
+    uint32_t live_omitted_rt_pipeline_cls;
+    uint32_t live_omitted_rtas_cls;
+    uint32_t live_omitted_stream_output_cls;
 
     struct vkd3d_device_swapchain_info swapchain_info;
     struct vkd3d_device_frame_markers frame_markers;
@@ -6312,6 +6327,7 @@ uint64_t d3d12_device_get_descriptor_heap_gpu_va(struct d3d12_device *device, D3
 void d3d12_device_return_descriptor_heap_gpu_va(struct d3d12_device *device, uint64_t va);
 
 VkPipelineStageFlags2 vk_queue_shader_stages(struct d3d12_device *device, VkQueueFlags vk_queue_flags);
+VkPipelineStageFlags2 vk_command_list_queue_shader_stages(struct d3d12_command_list *list, VkQueueFlags vk_queue_flags);
 
 static inline bool d3d12_device_uses_descriptor_buffers(const struct d3d12_device *device)
 {
