@@ -1,0 +1,27 @@
+name: Draw state deduplication tests
+
+on:
+  pull_request:
+    paths:
+      - libs/vkd3d/vkd3d_private.h
+      - libs/vkd3d/state.c
+      - libs/vkd3d/command.c
+      - tests/state/**
+      - tests/test-draw-state-dedup.py
+      - .github/workflows/draw-state-dedup.yml
+
+permissions:
+  contents: read
+
+jobs:
+  draw-state-dedup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 tests/test-draw-state-dedup.py -v
+        env:
+          CC: clang
+          CFLAGS: -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all

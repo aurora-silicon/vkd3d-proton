@@ -1259,6 +1259,7 @@ static HRESULT d3d12_root_signature_init_root_descriptors(struct d3d12_root_sign
                     hoist_desc->table_index = i;
                     hoist_desc->parameter_index = hoisted_parameter_index;
                     hoist_desc->table_offset = range_descriptor_offset;
+                    root_signature->hoist_info.table_mask |= 1ull << i;
                     root_signature->hoist_info.num_desc++;
 
                     binding = &root_signature->bindings[context->binding_index];
