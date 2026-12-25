@@ -2065,6 +2065,7 @@ struct vkd3d_descriptor_hoist_desc
 struct vkd3d_descriptor_hoist_info
 {
     struct vkd3d_descriptor_hoist_desc desc[VKD3D_MAX_HOISTED_DESCRIPTORS];
+    uint64_t table_mask;
     unsigned int num_desc;
 };
 
@@ -3053,6 +3054,7 @@ struct vkd3d_pipeline_bindings
     uint32_t dirty_flags; /* vkd3d_pipeline_dirty_flags */
 
     uint32_t descriptor_tables[D3D12_MAX_ROOT_COST];
+    uint64_t hoisted_descriptor_dirty_tables;
     uint64_t legacy_descriptor_set_dirty_mask;
 
     /* Needed when VK_KHR_push_descriptor is not available. */
