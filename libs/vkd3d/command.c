@@ -20560,19 +20560,21 @@ static void d3d12_command_list_execute_query_resolve(struct d3d12_command_list *
 
 static void d3d12_command_list_flush_query_resolves(struct d3d12_command_list *list)
 {
-    unsigned int i;
+    unsigned int i, count;
 
     if (!list->query_resolve_count)
         return;
 
     d3d12_command_list_check_end_of_command_list_cleanup(list);
 
-    for (i = 0; i < list->query_resolve_count; i++)
-        d3d12_command_list_execute_query_resolve(list, &list->query_resolves[i]);
-
+    /* Reset before executing so re-entering d3d12_command_list_end_current_render_pass()
+     * from d3d12_command_list_begin_transfer() inside execute_query_resolve() does not recurse. */
+    count = list->query_resolve_count;
     list->query_resolve_count = 0;
-
     hash_map_clear(&list->query_resolve_lut);
+
+    for (i = 0; i < count; i++)
+        d3d12_command_list_execute_query_resolve(list, &list->query_resolves[i]);
 }
 
 static void d3d12_command_list_add_query_resolve(struct d3d12_command_list *list,
