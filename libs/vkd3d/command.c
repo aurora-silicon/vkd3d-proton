@@ -7540,35 +7540,68 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(struct d3d12_com
         FIXME("Unhandled resource state %#x.\n", unhandled_state);
 }
 
-static void d3d12_command_list_add_transition(struct d3d12_command_list *list, struct vkd3d_initial_transition *transition)
+struct vkd3d_initial_transition_entry
 {
-    bool skip;
-    size_t i;
+    struct hash_map_entry entry;
+    struct vkd3d_initial_transition transition;
+};
 
-    /* Search in reverse as we're more likely to use same resource again. */
-    for (i = list->init_transitions_count; i; i--)
+static uint32_t vkd3d_initial_transition_hash(const void *key)
+{
+    const struct vkd3d_initial_transition *t = key;
+
+    return hash_uint64(t->type == VKD3D_INITIAL_TRANSITION_TYPE_RESOURCE ?
+            (uintptr_t)t->resource.resource : (uintptr_t)t->query_heap);
+}
+
+static bool vkd3d_initial_transition_equal(const struct vkd3d_initial_transition *a,
+        const struct vkd3d_initial_transition *b)
+{
+    if (a->type != b->type)
+        return false;
+
+    return a->type == VKD3D_INITIAL_TRANSITION_TYPE_RESOURCE ?
+            a->resource.resource == b->resource.resource : a->query_heap == b->query_heap;
+}
+
+static bool vkd3d_initial_transition_compare(const void *key, const struct hash_map_entry *entry)
+{
+    return vkd3d_initial_transition_equal(key, &((const struct vkd3d_initial_transition_entry *)entry)->transition);
+}
+
+static void d3d12_command_list_add_transition(struct d3d12_command_list *list,
+        const struct vkd3d_initial_transition *transition)
+{
+    struct hash_map *lut = &list->init_transition_lut;
+    size_t i = list->init_transitions_count;
+
+    /* A short reverse scan saves a table allocation for small lists. Keep
+     * the most recent entry out of the index for consecutive uses, e.g.
+     * several mips of one texture. The first use decides whether to transition. */
+    if (i >= 32)
     {
-        if (list->init_transitions[i - 1].type != transition->type)
-            continue;
+        if (vkd3d_initial_transition_equal(transition, &list->init_transitions[--i]))
+            return;
 
-        switch (transition->type)
+        /* The array is unique and append-only, so used_count is the
+         * length of the indexed prefix, even if a previous grow failed. */
+        while (lut->used_count < i)
         {
-            case VKD3D_INITIAL_TRANSITION_TYPE_RESOURCE:
-                skip = list->init_transitions[i - 1].resource.resource == transition->resource.resource;
-                break;
+            struct vkd3d_initial_transition_entry entry;
 
-            case VKD3D_INITIAL_TRANSITION_TYPE_QUERY_HEAP:
-                skip = list->init_transitions[i - 1].query_heap == transition->query_heap;
+            entry.transition = list->init_transitions[lut->used_count];
+            if (!hash_map_insert(lut, &entry.transition, &entry.entry))
                 break;
-
-            default:
-                ERR("Unhandled transition type %u.\n", transition->type);
-                continue;
         }
 
-        if (skip)
+        if (hash_map_find(lut, transition))
             return;
     }
+
+    /* Also covers the unindexed suffix if the map could not grow. */
+    for (; i > lut->used_count; --i)
+        if (vkd3d_initial_transition_equal(transition, &list->init_transitions[i - 1]))
+            return;
 
     if (!vkd3d_array_reserve((void**)&list->init_transitions, &list->init_transitions_size,
             list->init_transitions_count + 1, sizeof(*list->init_transitions)))
@@ -7716,6 +7749,7 @@ ULONG STDMETHODCALLTYPE d3d12_command_list_Release(d3d12_command_list_iface *ifa
 
         vkd3d_free(list->rtv_resolves);
         vkd3d_free(list->rtv_resolve_regions);
+        hash_map_free(&list->init_transition_lut);
         vkd3d_free(list->init_transitions);
         vkd3d_free(list->query_ranges.ranges);
         vkd3d_free(list->active_queries);
@@ -8328,6 +8362,9 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
     list->rp_head_clean = false;
     list->rp_tail_open = false;
 
+    /* A large upload should not leave later lists clearing a large table. */
+    if (list->init_transition_lut.entries)
+        hash_map_free(&list->init_transition_lut);
     list->init_transitions_count = 0;
     list->query_ranges.count = 0;
     list->active_queries_count = 0;
@@ -27649,6 +27686,10 @@ static HRESULT d3d12_command_list_init(struct d3d12_command_list *list, struct d
     list->type = type;
 
     list->ID3D12GraphicsCommandListExt_iface.lpVtbl = &d3d12_command_list_vkd3d_ext_vtbl;
+
+    hash_map_init(&list->init_transition_lut,
+            vkd3d_initial_transition_hash, vkd3d_initial_transition_compare,
+            sizeof(struct vkd3d_initial_transition_entry));
 
     hash_map_init(&list->query_resolve_lut,
             vkd3d_query_lookup_entry_hash,

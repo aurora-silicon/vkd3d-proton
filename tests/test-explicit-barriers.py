@@ -71,17 +71,37 @@ class ExplicitBarriers(unittest.TestCase):
             extract(self.command_text, r"^static bool d3d12_command_list_barrier_is_noop\(.*?^\}"),
         ])
 
+        self.run_fixture("explicit_barriers", code)
+
+    def test_initial_transitions(self):
+        header = (COMMAND_C.parent / "vkd3d_private.h").read_text()
+        memory = (REPO / "libs" / "vkd3d-common" / "memory.c").read_text()
+        code = "".join([
+            extract(header, r"^enum vkd3d_initial_transition_type\n\{.*?^\};"),
+            extract(header, r"^struct vkd3d_initial_transition\n\{.*?^\};"),
+            extract(memory, r"^bool vkd3d_array_reserve\(.*?^\}"),
+            extract(self.command_text, r"^struct vkd3d_initial_transition_entry\n\{.*?^\};"),
+            extract(self.command_text, r"^static uint32_t vkd3d_initial_transition_hash\(.*?^\}"),
+            extract(self.command_text, r"^static bool vkd3d_initial_transition_equal\(.*?^\}"),
+            extract(self.command_text, r"^static bool vkd3d_initial_transition_compare\(.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_add_transition\(.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_track_resource_usage\([^;]*?\n\{.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_track_query_heap\([^;]*?\n\{.*?^\}"),
+        ])
+        self.run_fixture("initial_transitions", code)
+
+    def run_fixture(self, name, code):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
             (out / "functions.h").write_text(code)
 
             cc = shlex.split(os.environ.get("CC", "cc"))
             flags = shlex.split(os.environ.get("CFLAGS", "-O1"))
-            source = TESTS / "barriers" / "explicit_barriers.c"
+            source = TESTS / "barriers" / f"{name}.c"
             subprocess.run([*cc, *flags, "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-UNDEBUG",
-                            "-I", directory, str(source), "-o", str(out / "explicit_barriers")],
+                            "-I", directory, "-I", str(REPO / "include" / "private"), str(source), "-o", str(out / name)],
                            check=True)
-            subprocess.run([str(out / "explicit_barriers")], cwd=out, check=True)
+            subprocess.run([str(out / name)], cwd=out, check=True)
 
 
 if __name__ == "__main__":
