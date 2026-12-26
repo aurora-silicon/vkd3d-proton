@@ -154,7 +154,6 @@ enum D3D12_DESCRIPTOR_HEAP_TYPE
 enum vkd3d_pipeline_dirty_flag
 {
     VKD3D_PIPELINE_DIRTY_STATIC_SAMPLER_SET       = 0x00000001u,
-    VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS = 0x00000002u,
     VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS      = 0x00000004u,
     VKD3D_PIPELINE_DIRTY_INLINE_REDZONE           = 0x00000008u,
 };
@@ -212,10 +211,16 @@ struct vkd3d_shader_root_constant
     uint32_t constant_count;
 };
 
+struct vkd3d_shader_descriptor_table
+{
+    uint32_t table_index;
+};
+
 struct vkd3d_shader_root_parameter
 {
     enum D3D12_ROOT_PARAMETER_TYPE parameter_type;
     struct vkd3d_shader_root_constant constant;
+    struct vkd3d_shader_descriptor_table descriptor_table;
 };
 
 struct vkd3d_unique_resource
@@ -233,8 +238,28 @@ struct vkd3d_va_map
     unsigned int count;
 };
 
+typedef uint64_t VkPipelineLayout;
+typedef uint32_t VkShaderStageFlags;
+#define VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT 1
+
+typedef struct
+{
+    unsigned int sType;
+    const void *pNext;
+    uint32_t offset;
+    struct { const void *address; size_t size; } data;
+} VkPushDataInfoEXT;
+
+union vkd3d_root_parameter_data
+{
+    uint32_t root_constants[D3D12_MAX_ROOT_COST];
+    VkDeviceAddress root_descriptor_vas[D3D12_MAX_ROOT_COST / 2];
+};
+
 struct vkd3d_vk_device_procs
 {
+    void (*vkCmdPushConstants)(int, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void *);
+    void (*vkCmdPushDataEXT)(int, const VkPushDataInfoEXT *);
     void (*vkDestroyBufferView)(VkDevice device, VkBufferView view, const void *alloc);
 };
 
@@ -272,6 +297,7 @@ struct d3d12_root_signature
     struct d3d12_device *device;
     VkDescriptorSetLayout vk_sampler_descriptor_layout;
     unsigned int descriptor_table_count;
+    unsigned int descriptor_table_offset;
     uint64_t descriptor_table_mask;
     uint64_t root_descriptor_raw_va_mask;
     uint64_t root_descriptor_push_mask;
@@ -304,6 +330,7 @@ struct vkd3d_pipeline_bindings
     uint32_t dirty_flags;
 
     uint32_t descriptor_tables[D3D12_MAX_ROOT_COST];
+    uint64_t descriptor_table_dirty_mask;
     uint64_t hoisted_descriptor_dirty_tables;
     uint64_t legacy_descriptor_set_dirty_mask;
 
@@ -402,6 +429,7 @@ struct d3d12_command_list
 
     struct
     {
+        int vk_command_buffer;
         struct
         {
             bool mapped;
@@ -510,6 +538,66 @@ static void mock_destroy_buffer_view(VkDevice device, VkBufferView view, const v
     (void)view;
     (void)alloc;
     g_destroy_buffer_view_calls++;
+}
+
+static bool use_heap;
+static unsigned int push_count, push_offset, push_size;
+static uint32_t pushed[D3D12_MAX_ROOT_COST];
+
+static void record_push(uint32_t offset, uint32_t size, const void *data)
+{
+    assert(size && offset <= sizeof(pushed) && size <= sizeof(pushed) - offset);
+    push_count++;
+    push_offset = offset;
+    push_size = size;
+    memcpy((uint8_t *)pushed + offset, data, size);
+}
+
+static void mock_push_constants(int cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
+        uint32_t offset, uint32_t size, const void *data)
+{
+    assert(!use_heap && cmd == 1 && layout == 2 && stages == 3);
+    record_push(offset, size, data);
+}
+
+static void mock_push_data(int cmd, const VkPushDataInfoEXT *info)
+{
+    assert(use_heap && cmd == 1 && info->sType == VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT && !info->pNext);
+    record_push(info->offset, info->data.size, info->data.address);
+}
+
+static bool d3d12_device_use_descriptor_heap(const struct d3d12_device *device)
+{
+    return use_heap;
+}
+
+static unsigned int vkd3d_log2i(unsigned int value)
+{
+    return 31 - __builtin_clz(value);
+}
+
+static unsigned int vkd3d_bitmask_tzcnt64(uint64_t mask)
+{
+    return __builtin_ctzll(mask);
+}
+
+static unsigned int vkd3d_bitmask_iter64(uint64_t *mask)
+{
+    unsigned int i = __builtin_ctzll(*mask);
+    *mask &= *mask - 1;
+    return i;
+}
+
+static const struct vkd3d_shader_descriptor_table *root_signature_get_descriptor_table(
+        const struct d3d12_root_signature *rs, unsigned int index)
+{
+    return &rs->parameters[index].descriptor_table;
+}
+
+static uint32_t cp_view_table(struct d3d12_command_list *list, struct vkd3d_pipeline_bindings *bindings,
+        const struct vkd3d_shader_descriptor_table *table, uint32_t start)
+{
+    return list->cmd.view_versions.mapped ? start + 100 : start;
 }
 
 #include "functions.h"
@@ -623,41 +711,44 @@ static void test_hoisted_cbv_and_table_dedup(void)
 
     /* Simulate draw consuming dirty state. */
     b->dirty_flags = 0;
+    b->descriptor_table_dirty_mask = 0;
     b->root_descriptor_dirty_mask = 0;
     g_va_map_deref_calls = 0;
 
     /* Rebinding NON-hoisted table 1 must NOT dirty hoisted descriptors. */
     d3d12_command_list_set_descriptor_table(&list, b, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ 7 });
-    assert(b->dirty_flags == VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS);
+    assert(!b->dirty_flags && b->descriptor_table_dirty_mask == (1ull << 1));
     assert(b->hoisted_descriptor_dirty_tables == 0);
 
     /* Rebinding NON-hoisted table 1 with the SAME offset must NOT dirty table offsets. */
     b->dirty_flags = 0;
+    b->descriptor_table_dirty_mask = 0;
     d3d12_command_list_set_descriptor_table(&list, b, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ 7 });
-    assert(b->dirty_flags == 0);
+    assert(!b->dirty_flags && !b->descriptor_table_dirty_mask);
 
     /* When view_versions.mapped is active, even identical table offset must dirty offsets. */
     list.cmd.view_versions.mapped = true;
     d3d12_command_list_set_descriptor_table(&list, b, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ 7 });
-    assert(b->dirty_flags == VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS);
+    assert(!b->dirty_flags && b->descriptor_table_dirty_mask == rs.descriptor_table_mask);
     list.cmd.view_versions.mapped = false;
     b->dirty_flags = 0;
+    b->descriptor_table_dirty_mask = 0;
 
     /* Embedded variant: corrupt MSB handle is ignored; identical offset is deduped. */
     d3d12_command_list_set_descriptor_table_embedded(&list, b, 1,
             (D3D12_GPU_DESCRIPTOR_HANDLE){ (1ull << 63) | (99ull << 6) }, 6, 4);
     assert(b->descriptor_tables[1] == 7);
-    assert(b->dirty_flags == 0);
+    assert(!b->dirty_flags && !b->descriptor_table_dirty_mask);
     d3d12_command_list_set_descriptor_table_embedded(&list, b, 1,
             (D3D12_GPU_DESCRIPTOR_HANDLE){ 7ull << 6 }, 6, 4);
-    assert(b->dirty_flags == 0);
+    assert(!b->dirty_flags && !b->descriptor_table_dirty_mask);
 
     /* Rebinding hoisted table 0 to view[2] (different table offset, IDENTICAL resolved CBV):
      * - Marks ONLY table 0 dirty in hoisted_descriptor_dirty_tables.
      * - update_hoisted_descriptors performs ONLY 1 VA deref (skips table 2!).
      * - Resolved (VkBuffer, offset, range) matches -> root_descriptor_dirty_mask stays 0! */
     d3d12_command_list_set_descriptor_table(&list, b, 0, (D3D12_GPU_DESCRIPTOR_HANDLE){ 2 });
-    assert(b->dirty_flags == (VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS | VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS));
+    assert(b->dirty_flags == VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS && b->descriptor_table_dirty_mask == 1);
     assert(b->hoisted_descriptor_dirty_tables == (1ull << 0));
 
     g_va_map_deref_calls = 0;
@@ -672,6 +763,7 @@ static void test_hoisted_cbv_and_table_dedup(void)
     views[2].info.buffer.va = 0x30200;
     views[2].info.buffer.range = 256;
     b->dirty_flags = 0;
+    b->descriptor_table_dirty_mask = 0;
     d3d12_command_list_set_descriptor_table(&list, b, 0, (D3D12_GPU_DESCRIPTOR_HANDLE){ 2 });
     assert(b->dirty_flags == VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS);
     assert(b->hoisted_descriptor_dirty_tables == (1ull << 0));
@@ -742,6 +834,120 @@ static void test_root_constants_dedup(void)
     b->root_constant_dirty_mask = 0;
     d3d12_command_list_set_root_constants(&list, b, 0, 2, 2, updated);
     assert(b->root_constant_dirty_mask == 0);
+}
+
+static void test_root_push_ranges(bool heap)
+{
+    struct d3d12_command_list list;
+    struct d3d12_device device;
+    struct d3d12_command_allocator allocator;
+    struct vkd3d_pipeline_bindings *b = &list.graphics_bindings;
+    struct d3d12_root_signature rs = {0};
+    union vkd3d_root_parameter_data block;
+    uint32_t expected[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+    unsigned int i;
+
+    init_list(&list, &device, &allocator);
+    device.vk_procs.vkCmdPushConstants = mock_push_constants;
+    device.vk_procs.vkCmdPushDataEXT = mock_push_data;
+    use_heap = heap;
+    list.cmd.vk_command_buffer = 1;
+    b->root_signature = &rs;
+    rs.root_descriptor_raw_va_mask = 1ull << 2;
+    rs.root_descriptor_push_mask = 1ull << 6;
+    rs.root_constant_mask = (1ull << 0) | (1ull << 3) | (1ull << 5);
+    rs.parameters[0].constant = (struct vkd3d_shader_root_constant){2, 1};
+    rs.parameters[3].constant = (struct vkd3d_shader_root_constant){3, 2};
+    rs.parameters[5].constant = (struct vkd3d_shader_root_constant){5, 2};
+    rs.descriptor_table_offset = 7 * sizeof(uint32_t);
+    rs.descriptor_table_count = 2;
+    rs.descriptor_table_mask = (1ull << 1) | (1ull << 4);
+    rs.parameters[4].descriptor_table.table_index = 1;
+    b->descriptor_tables[1] = 8;
+    b->descriptor_tables[4] = 9;
+    memcpy(&b->root_descriptors[2].info.va, expected, sizeof(VkDeviceAddress));
+    memcpy(&b->root_constants[2], &expected[2], 5 * sizeof(uint32_t));
+
+    /* All combinations of the raw VA, three constant blocks and the tables.
+     * Poison even the unchanged words to check what goes into any holes. */
+    for (i = 0; i < 32; i++)
+    {
+        unsigned int first = i & 1 ? 0 : i & 2 ? 2 : i & 4 ? 3 : i & 8 ? 5 : 7;
+        unsigned int end = i & 16 ? 9 : i & 8 ? 7 : i & 4 ? 5 : i & 2 ? 3 : 2;
+
+        b->root_descriptor_dirty_mask = rs.root_descriptor_push_mask | (i & 1 ? rs.root_descriptor_raw_va_mask : 0);
+        b->root_constant_dirty_mask = (i & 2 ? 1ull << 0 : 0) | (i & 4 ? 1ull << 3 : 0) | (i & 8 ? 1ull << 5 : 0);
+        b->descriptor_table_dirty_mask = i & 16 ? rs.descriptor_table_mask : 0;
+        memset(pushed, 0xff, sizeof(pushed));
+        push_count = 0;
+        d3d12_command_list_update_push_constants(&list, b, 2, 3);
+        assert(b->root_descriptor_dirty_mask == rs.root_descriptor_push_mask);
+        assert(!b->root_constant_dirty_mask && !b->descriptor_table_dirty_mask);
+        assert(push_count == (i != 0));
+        if (!i)
+            continue;
+        assert(push_offset == first * sizeof(uint32_t) && push_size == (end - first) * sizeof(uint32_t));
+        assert(!memcmp(pushed + first, expected + first, push_size));
+    }
+
+    /* A late table alone, then an earlier constant and only the first table. */
+    push_count = 0;
+    b->descriptor_table_dirty_mask = 1ull << 4;
+    d3d12_command_list_update_push_constants(&list, b, 2, 3);
+    assert(push_count == 1 && push_offset == 32 && push_size == 4 && pushed[8] == 9);
+    b->root_constant_dirty_mask = 1ull << 3;
+    b->descriptor_table_dirty_mask = 1ull << 1;
+    d3d12_command_list_update_push_constants(&list, b, 2, 3);
+    assert(push_count == 2 && push_offset == 12 && push_size == 20);
+    assert(!memcmp(pushed + 3, expected + 3, push_size));
+
+    list.cmd.view_versions.mapped = true;
+    d3d12_command_list_invalidate_push_constants(b);
+    d3d12_command_list_fetch_root_parameter_data(&list, b, &block);
+    assert(block.root_constants[7] == 108 && block.root_constants[8] == 109);
+    assert(!memcmp(block.root_constants, expected, 7 * sizeof(uint32_t)));
+    push_count = 0;
+    d3d12_command_list_update_push_constants(&list, b, 2, 3);
+    assert(push_count == 1 && push_offset == 0 && push_size == sizeof(expected));
+    assert(!memcmp(pushed, &block, sizeof(expected)));
+    assert(b->descriptor_tables[1] == 8 && b->descriptor_tables[4] == 9);
+
+    /* Full-width constant masks and the last dword must both work. */
+    memset(&rs, 0, sizeof(rs));
+    for (i = 0; i < D3D12_MAX_ROOT_COST; ++i)
+    {
+        rs.parameters[i].constant = (struct vkd3d_shader_root_constant){i, 1};
+        b->root_constants[i] = 64 - i;
+    }
+    rs.root_constant_mask = UINT64_MAX;
+    rs.descriptor_table_offset = sizeof(pushed);
+    d3d12_command_list_invalidate_push_constants(b);
+    push_count = 0;
+    d3d12_command_list_update_push_constants(&list, b, 2, 3);
+    assert(push_count == 1 && !push_offset && push_size == sizeof(pushed));
+    assert(!memcmp(pushed, b->root_constants, sizeof(pushed)));
+    b->root_constant_dirty_mask = 1ull << 63;
+    d3d12_command_list_update_push_constants(&list, b, 2, 3);
+    assert(push_count == 2 && push_offset == 252 && push_size == 4);
+    b->root_constant_dirty_mask = 1;
+    d3d12_command_list_update_push_constants(&list, b, 2, 0);
+    assert(push_count == 2 && !b->root_constant_dirty_mask);
+
+    /* Include the intermediate clean table when the changed range ends at bit 63. */
+    list.cmd.view_versions.mapped = false;
+    rs.root_constant_mask = 0;
+    rs.descriptor_table_offset = 0;
+    rs.descriptor_table_mask = UINT64_MAX;
+    rs.descriptor_table_count = D3D12_MAX_ROOT_COST;
+    for (i = 0; i < D3D12_MAX_ROOT_COST; ++i)
+    {
+        rs.parameters[i].descriptor_table.table_index = i;
+        b->descriptor_tables[i] = i;
+    }
+    b->descriptor_table_dirty_mask = (1ull << 61) | (1ull << 63);
+    d3d12_command_list_update_push_constants(&list, b, 2, 3);
+    assert(push_count == 3 && push_offset == 244 && push_size == 12);
+    assert(pushed[61] == 61 && pushed[62] == 62 && pushed[63] == 63);
 }
 
 static void test_root_descriptors_dedup(void)
@@ -988,6 +1194,7 @@ static void test_set_descriptor_heaps_noop_early_out(void)
     memset(&rs, 0, sizeof(rs));
     rs.device = &device;
     rs.descriptor_table_count = 2;
+    rs.descriptor_table_mask = 0x18ull;
     rs.root_constant_mask = 0x3ull;
     rs.root_descriptor_raw_va_mask = 0x4ull;
     rs.heap.redzone_style = VKD3D_ROOT_SIGNATURE_HEAP_REDZONE_STYLE_INLINE;
@@ -1022,14 +1229,17 @@ static void test_set_descriptor_heaps_noop_early_out(void)
     assert(g_update_global_heap_calls == 1);
     assert(list.graphics_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE);
     assert(list.graphics_bindings.root_constant_dirty_mask == rs.root_constant_mask);
+    assert(list.graphics_bindings.descriptor_table_dirty_mask == rs.descriptor_table_mask);
     assert(list.compute_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE);
 
     /* Clear dirty state (simulating draws/dispatches). */
     list.graphics_bindings.dirty_flags = 0;
     list.graphics_bindings.root_constant_dirty_mask = 0;
+    list.graphics_bindings.descriptor_table_dirty_mask = 0;
     list.graphics_bindings.root_descriptor_dirty_mask = 0;
     list.compute_bindings.dirty_flags = 0;
     list.compute_bindings.root_constant_dirty_mask = 0;
+    list.compute_bindings.descriptor_table_dirty_mask = 0;
     list.compute_bindings.root_descriptor_dirty_mask = 0;
 
     /* Redundant SetDescriptorHeaps with identical heaps must NOT invalidate root params! */
@@ -1037,9 +1247,11 @@ static void test_set_descriptor_heaps_noop_early_out(void)
     assert(g_update_global_heap_calls == 1);
     assert(list.graphics_bindings.dirty_flags == 0);
     assert(list.graphics_bindings.root_constant_dirty_mask == 0);
+    assert(list.graphics_bindings.descriptor_table_dirty_mask == 0);
     assert(list.graphics_bindings.root_descriptor_dirty_mask == 0);
     assert(list.compute_bindings.dirty_flags == 0);
     assert(list.compute_bindings.root_constant_dirty_mask == 0);
+    assert(list.compute_bindings.descriptor_table_dirty_mask == 0);
     assert(list.compute_bindings.root_descriptor_dirty_mask == 0);
 
     /* Changing resource heap DOES update global heap and invalidate root parameters. */
@@ -1048,6 +1260,7 @@ static void test_set_descriptor_heaps_noop_early_out(void)
     assert(g_update_global_heap_calls == 2);
     assert(list.graphics_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE);
     assert(list.graphics_bindings.root_constant_dirty_mask == rs.root_constant_mask);
+    assert(list.graphics_bindings.descriptor_table_dirty_mask == rs.descriptor_table_mask);
     assert(list.compute_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE);
 
     /* Changing sampler heap updates global heap and invalidates root parameters when resource heap is set. */
@@ -1062,6 +1275,8 @@ int main(void)
 {
     test_hoisted_cbv_and_table_dedup();
     test_root_constants_dedup();
+    test_root_push_ranges(false);
+    test_root_push_ranges(true);
     test_root_descriptors_dedup();
     test_ibo_and_vbo_dedup();
     test_viewport_and_scissor_dedup();

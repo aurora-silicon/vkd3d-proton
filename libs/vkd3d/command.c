@@ -7267,8 +7267,7 @@ void d3d12_command_list_end_current_render_pass(struct d3d12_command_list *list,
 
 static void d3d12_command_list_invalidate_push_constants(struct vkd3d_pipeline_bindings *bindings)
 {
-    if (bindings->root_signature->descriptor_table_count)
-        bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
+    bindings->descriptor_table_dirty_mask = bindings->root_signature->descriptor_table_mask;
 
     bindings->root_descriptor_dirty_mask =
             bindings->root_signature->root_descriptor_raw_va_mask |
@@ -9096,7 +9095,9 @@ static void cp_view_enable(struct d3d12_command_list *list, bool enable)
     if (list->cmd.view_versions.mapped != enable)
     {
         list->cmd.view_versions.mapped = enable;
-        list->graphics_bindings.dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
+        if (list->graphics_bindings.root_signature)
+            list->graphics_bindings.descriptor_table_dirty_mask =
+                    list->graphics_bindings.root_signature->descriptor_table_mask;
     }
 }
 
@@ -9811,18 +9812,12 @@ static bool cp_view_publish(struct d3d12_command_list *l, struct d3d12_command_l
     return shadow;
 }
 
-static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_command_list *list,
-        struct vkd3d_pipeline_bindings *bindings, VkPipelineLayout layout, VkShaderStageFlags push_stages)
+static void d3d12_command_list_fetch_descriptor_table_offsets(struct d3d12_command_list *list,
+        struct vkd3d_pipeline_bindings *bindings, uint64_t descriptor_table_mask, uint32_t *table_offsets)
 {
     const struct d3d12_root_signature *root_signature = bindings->root_signature;
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const struct vkd3d_shader_descriptor_table *table;
-    uint32_t table_offsets[D3D12_MAX_ROOT_COST];
     unsigned int root_parameter_index;
-    uint64_t descriptor_table_mask;
-
-    assert(root_signature->descriptor_table_count);
-    descriptor_table_mask = root_signature->descriptor_table_mask;
 
     while (descriptor_table_mask)
     {
@@ -9860,28 +9855,6 @@ static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_comm
         }
 #endif
     }
-
-    /* Set descriptor offsets */
-    if (d3d12_device_use_descriptor_heap(list->device))
-    {
-        VkPushDataInfoEXT info;
-        memset(&info, 0, sizeof(info));
-        info.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
-        info.offset = root_signature->descriptor_table_offset;
-        info.data.address = table_offsets;
-        info.data.size = root_signature->descriptor_table_count * sizeof(uint32_t);
-        VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &info));
-    }
-    else if (push_stages)
-    {
-        VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer,
-                layout, push_stages,
-                root_signature->descriptor_table_offset,
-                root_signature->descriptor_table_count * sizeof(uint32_t),
-                table_offsets));
-    }
-
-    bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
 }
 
 static void vk_write_descriptor_set_from_root_descriptor(struct d3d12_command_list *list,
@@ -10065,152 +10038,156 @@ static void d3d12_command_list_update_static_samplers(struct d3d12_command_list 
     bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_STATIC_SAMPLER_SET;
 }
 
-static void d3d12_command_list_update_root_constants(struct d3d12_command_list *list,
-        struct vkd3d_pipeline_bindings *bindings,
-        VkPipelineLayout layout, VkShaderStageFlags push_stages)
-{
-    const struct d3d12_root_signature *root_signature = bindings->root_signature;
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
-    const struct vkd3d_shader_root_constant *root_constant;
-    unsigned int root_parameter_index;
-
-    if (!push_stages)
-    {
-        bindings->root_constant_dirty_mask = 0;
-        return;
-    }
-
-    if (d3d12_device_use_descriptor_heap(list->device))
-    {
-        VkPushDataInfoEXT info;
-        memset(&info, 0, sizeof(info));
-        info.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
-
-        while (bindings->root_constant_dirty_mask)
-        {
-            root_parameter_index = vkd3d_bitmask_iter64(&bindings->root_constant_dirty_mask);
-            root_constant = root_signature_get_32bit_constants(root_signature, root_parameter_index);
-            info.data.address = &bindings->root_constants[root_constant->constant_index];
-            info.offset = root_constant->constant_index * sizeof(uint32_t);
-            info.data.size = root_constant->constant_count * sizeof(uint32_t);
-            VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &info));
-        }
-    }
-    else
-    {
-        while (bindings->root_constant_dirty_mask)
-        {
-            root_parameter_index = vkd3d_bitmask_iter64(&bindings->root_constant_dirty_mask);
-            root_constant = root_signature_get_32bit_constants(root_signature, root_parameter_index);
-            VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer,
-                    layout, push_stages,
-                    root_constant->constant_index * sizeof(uint32_t),
-                    root_constant->constant_count * sizeof(uint32_t),
-                    &bindings->root_constants[root_constant->constant_index]));
-        }
-    }
-}
-
-static unsigned int d3d12_command_list_fetch_root_descriptor_vas(struct d3d12_command_list *list,
-        struct vkd3d_pipeline_bindings *bindings, union vkd3d_root_parameter_data *dst_data)
+static unsigned int d3d12_command_list_fetch_root_descriptor_vas(
+        const struct vkd3d_pipeline_bindings *bindings, union vkd3d_root_parameter_data *dst_data)
 {
     const struct d3d12_root_signature *root_signature = bindings->root_signature;
     uint64_t root_descriptor_mask = root_signature->root_descriptor_raw_va_mask;
     unsigned int va_idx = 0;
 
-    /* Ignore dirty mask. We'll always update all VAs either via push constants
-     * in order to reduce API calls, or an inline uniform buffer in which case
-     * we need to re-upload all data anyway. */
     while (root_descriptor_mask)
     {
         unsigned int root_parameter_index = vkd3d_bitmask_iter64(&root_descriptor_mask);
         dst_data->root_descriptor_vas[va_idx++] = bindings->root_descriptors[root_parameter_index].info.va;
     }
 
-    return va_idx;
-}
-
-static void d3d12_command_list_fetch_root_parameter_uniform_block_data(struct d3d12_command_list *list,
-        struct vkd3d_pipeline_bindings *bindings, union vkd3d_root_parameter_data *dst_data)
-{
-    const struct d3d12_root_signature *root_signature = bindings->root_signature;
-    uint64_t root_constant_mask = root_signature->root_constant_mask;
-    const struct vkd3d_shader_root_constant *root_constant;
-    const uint32_t *src_data = bindings->root_constants;
-    const struct vkd3d_shader_descriptor_table *table;
-    unsigned int root_parameter_index;
-    uint64_t descriptor_table_mask;
-    uint32_t first_table_offset;
-
-    /* Root descriptors are already filled in dst_data. */
-
-    while (root_constant_mask)
-    {
-        root_parameter_index = vkd3d_bitmask_iter64(&root_constant_mask);
-        root_constant = root_signature_get_32bit_constants(root_signature, root_parameter_index);
-
-        memcpy(&dst_data->root_constants[root_constant->constant_index],
-                &src_data[root_constant->constant_index],
-                root_constant->constant_count * sizeof(uint32_t));
-    }
-
-    first_table_offset = root_signature->descriptor_table_offset / sizeof(uint32_t);
-    descriptor_table_mask = root_signature->descriptor_table_mask;
-
-    while (descriptor_table_mask)
-    {
-        root_parameter_index = vkd3d_bitmask_iter64(&descriptor_table_mask);
-        table = root_signature_get_descriptor_table(root_signature, root_parameter_index);
-        dst_data->root_constants[first_table_offset + table->table_index] =
-            cp_view_table(list, bindings, table, bindings->descriptor_tables[root_parameter_index]);
-    }
+    return va_idx * (sizeof(VkDeviceAddress) / sizeof(uint32_t));
 }
 
 void d3d12_command_list_fetch_root_parameter_data(struct d3d12_command_list *list,
         struct vkd3d_pipeline_bindings *bindings, union vkd3d_root_parameter_data *dst_data)
 {
-    d3d12_command_list_fetch_root_descriptor_vas(list, bindings, dst_data);
-    d3d12_command_list_fetch_root_parameter_uniform_block_data(list, bindings, dst_data);
+    const struct d3d12_root_signature *rs = bindings->root_signature;
+    unsigned int first_table = rs->descriptor_table_offset / sizeof(uint32_t);
+    unsigned int first_constant;
+
+    first_constant = d3d12_command_list_fetch_root_descriptor_vas(bindings, dst_data);
+    if (first_table > first_constant)
+        memcpy(&dst_data->root_constants[first_constant], &bindings->root_constants[first_constant],
+                (first_table - first_constant) * sizeof(uint32_t));
+    if (rs->descriptor_table_count)
+        d3d12_command_list_fetch_descriptor_table_offsets(list, bindings,
+                rs->descriptor_table_mask, &dst_data->root_constants[first_table]);
+}
+
+static inline unsigned int d3d12_last_root_parameter(uint64_t mask)
+{
+    assert(mask);
+    return mask >> 32 ? 32 + vkd3d_log2i((uint32_t)(mask >> 32)) : vkd3d_log2i((uint32_t)mask);
+}
+
+static void d3d12_command_list_update_push_constants(struct d3d12_command_list *list,
+        struct vkd3d_pipeline_bindings *bindings, VkPipelineLayout layout, VkShaderStageFlags push_stages)
+{
+    const struct d3d12_root_signature *rs = bindings->root_signature;
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    uint64_t tables = bindings->descriptor_table_dirty_mask;
+    uint64_t constants = bindings->root_constant_dirty_mask;
+    bool raw_va = !!(bindings->root_descriptor_dirty_mask & rs->root_descriptor_raw_va_mask);
+    unsigned int first = D3D12_MAX_ROOT_COST, end = 0;
+    const uint32_t *data = bindings->root_constants;
+    union vkd3d_root_parameter_data packed;
+
+    /* d3d12_root_signature_init_push_constants packs each group in parameter
+     * order, so the first and last dirty parameters delimit one push range. */
+    if (constants)
+    {
+        const struct vkd3d_shader_root_constant *c;
+
+        c = root_signature_get_32bit_constants(rs, vkd3d_bitmask_iter64(&constants));
+        first = c->constant_index;
+        if (constants)
+            c = root_signature_get_32bit_constants(rs, d3d12_last_root_parameter(constants));
+        end = c->constant_index + c->constant_count;
+        bindings->root_constant_dirty_mask = 0;
+    }
+
+    if (raw_va || tables)
+    {
+        unsigned int constant_begin = first, constant_end = end;
+
+        if (raw_va)
+        {
+            constant_begin = d3d12_command_list_fetch_root_descriptor_vas(bindings, &packed);
+            first = 0;
+            end = max(end, constant_begin);
+            /* Instruction QA also pushes its control descriptors on VA updates. */
+            if (!vkd3d_descriptor_debug_active_instruction_qa_checks())
+                bindings->root_descriptor_dirty_mask &= ~rs->root_descriptor_raw_va_mask;
+        }
+
+        if (tables)
+        {
+            unsigned int base = rs->descriptor_table_offset / sizeof(uint32_t);
+            unsigned int table_begin = 0, table_end = rs->descriptor_table_count;
+            uint64_t mask = rs->descriptor_table_mask;
+
+            /* A preceding VA or constant update needs the entire prefix up to
+             * the last dirty table. Otherwise skip unchanged leading tables. */
+            if (tables != mask)
+            {
+                unsigned int hi = d3d12_last_root_parameter(tables);
+                mask &= UINT64_MAX >> (63 - hi);
+                table_end = root_signature_get_descriptor_table(rs, hi)->table_index + 1;
+                if (first == D3D12_MAX_ROOT_COST)
+                {
+                    unsigned int lo = vkd3d_bitmask_tzcnt64(tables);
+                    mask &= UINT64_MAX << lo;
+                    table_begin = root_signature_get_descriptor_table(rs, lo)->table_index;
+                }
+            }
+
+            d3d12_command_list_fetch_descriptor_table_offsets(list, bindings, mask, &packed.root_constants[base]);
+            first = min(first, base + table_begin);
+            end = base + table_end;
+            constant_end = base;
+            bindings->descriptor_table_dirty_mask = 0;
+        }
+
+        /* Preserve the canonical constants across root signature changes.
+         * Include clean words between two updates in the combined payload. */
+        if (constant_begin < constant_end)
+            memcpy(&packed.root_constants[constant_begin], &bindings->root_constants[constant_begin],
+                    (constant_end - constant_begin) * sizeof(uint32_t));
+        data = packed.root_constants;
+    }
+
+    if (!push_stages || first >= end)
+        return;
+
+    if (d3d12_device_use_descriptor_heap(list->device))
+    {
+        VkPushDataInfoEXT info;
+        memset(&info, 0, sizeof(info));
+        info.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
+        info.offset = first * sizeof(uint32_t);
+        info.data.address = &data[first];
+        info.data.size = (end - first) * sizeof(uint32_t);
+        VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &info));
+    }
+    else
+    {
+        VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer, layout, push_stages,
+                first * sizeof(uint32_t), (end - first) * sizeof(uint32_t), &data[first]));
+    }
 }
 
 static void d3d12_command_list_update_root_descriptors(struct d3d12_command_list *list,
         struct vkd3d_pipeline_bindings *bindings, VkPipelineBindPoint vk_bind_point,
-        VkPipelineLayout layout, VkShaderStageFlags push_stages, uint32_t root_signature_flags)
+        VkPipelineLayout layout, uint32_t root_signature_flags)
 {
     const struct d3d12_root_signature *root_signature = bindings->root_signature;
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkWriteDescriptorSet descriptor_writes[D3D12_MAX_ROOT_COST / 2];
     const struct vkd3d_shader_root_parameter *root_parameter;
-    union vkd3d_root_parameter_data *ptr_root_parameter_data;
-    union vkd3d_root_parameter_data root_parameter_data;
     unsigned int descriptor_write_count = 0;
     struct vkd3d_scratch_allocation alloc;
     VkDescriptorBufferInfo buffer_info;
     unsigned int root_parameter_index;
-    unsigned int va_count = 0;
     uint64_t dirty_push_mask;
-
-    if (root_signature_flags & VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK)
-    {
-        d3d12_command_allocator_allocate_scratch_memory(list->allocator,
-                VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD, sizeof(root_parameter_data),
-                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, ~0u, &alloc);
-        ptr_root_parameter_data = alloc.host_ptr;
-
-        /* Dirty all state that enters push UBO block to make sure it's emitted.
-         * Push descriptors that are not raw VA can be emitted on a partial basis.
-         * Root constants and tables are always considered dirty here, so omit that. */
-        bindings->root_descriptor_dirty_mask |= root_signature->root_descriptor_raw_va_mask;
-    }
-    else
-        ptr_root_parameter_data = &root_parameter_data;
 
     if (bindings->root_descriptor_dirty_mask)
     {
-        /* If any raw VA descriptor is dirty, we need to update all of them. */
-        if (root_signature->root_descriptor_raw_va_mask & bindings->root_descriptor_dirty_mask)
-            va_count = d3d12_command_list_fetch_root_descriptor_vas(list, bindings, ptr_root_parameter_data);
-
         /* TODO bind null descriptors for inactive root descriptors. */
         dirty_push_mask =
                 bindings->root_descriptor_dirty_mask &
@@ -10234,11 +10211,14 @@ static void d3d12_command_list_update_root_descriptors(struct d3d12_command_list
 
     if (root_signature_flags & VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK)
     {
-        d3d12_command_list_fetch_root_parameter_uniform_block_data(list, bindings, ptr_root_parameter_data);
+        d3d12_command_allocator_allocate_scratch_memory(list->allocator,
+                VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD, sizeof(union vkd3d_root_parameter_data),
+                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, ~0u, &alloc);
+        d3d12_command_list_fetch_root_parameter_data(list, bindings, alloc.host_ptr);
 
         /* Reset dirty flags to avoid redundant updates in the future.
          * We consume all constants / tables here regardless of dirty state. */
-        bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
+        bindings->descriptor_table_dirty_mask = 0;
         bindings->root_constant_dirty_mask = 0;
 
         vk_write_descriptor_set_from_scratch_push_ubo(&descriptor_writes[descriptor_write_count],
@@ -10246,25 +10226,6 @@ static void d3d12_command_list_update_root_descriptors(struct d3d12_command_list
                 root_signature->push_constant_ubo_binding.binding);
 
         descriptor_write_count += 1;
-    }
-    else if (va_count)
-    {
-        if (d3d12_device_use_descriptor_heap(list->device))
-        {
-            VkPushDataInfoEXT info;
-            memset(&info, 0, sizeof(info));
-            info.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
-            info.data.address = root_parameter_data.root_descriptor_vas;
-            info.data.size = va_count * sizeof(*root_parameter_data.root_descriptor_vas);
-            VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &info));
-        }
-        else if (push_stages)
-        {
-            VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer,
-                    layout, push_stages,
-                    0, va_count * sizeof(*root_parameter_data.root_descriptor_vas),
-                    root_parameter_data.root_descriptor_vas));
-        }
     }
 
 #ifdef VKD3D_ENABLE_DESCRIPTOR_QA
@@ -10394,27 +10355,21 @@ static void d3d12_command_list_update_descriptors(struct d3d12_command_list *lis
 
     if (bind_point_layout->flags & VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK)
     {
-        /* Root constants and descriptor table offsets are part of the root descriptor set */
         if (bindings->root_descriptor_dirty_mask || bindings->root_constant_dirty_mask
-                || (bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS))
-        {
-            d3d12_command_list_update_root_descriptors(list, bindings, vk_bind_point, layout, push_stages,
+                || bindings->descriptor_table_dirty_mask)
+            d3d12_command_list_update_root_descriptors(list, bindings, vk_bind_point, layout,
                     bind_point_layout->flags);
-        }
     }
     else
     {
+        if ((bindings->root_descriptor_dirty_mask & rs->root_descriptor_raw_va_mask)
+                || bindings->root_constant_dirty_mask
+                || bindings->descriptor_table_dirty_mask)
+            d3d12_command_list_update_push_constants(list, bindings, layout, push_stages);
+
         if (bindings->root_descriptor_dirty_mask)
-        {
-            d3d12_command_list_update_root_descriptors(list, bindings, vk_bind_point, layout, push_stages,
+            d3d12_command_list_update_root_descriptors(list, bindings, vk_bind_point, layout,
                     bind_point_layout->flags);
-        }
-
-        if (bindings->root_constant_dirty_mask)
-            d3d12_command_list_update_root_constants(list, bindings, layout, push_stages);
-
-        if (bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS)
-            d3d12_command_list_update_descriptor_table_offsets(list, bindings, layout, push_stages);
 
         if (bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE)
             d3d12_command_list_update_inline_redzone(list, bindings);
@@ -17963,15 +17918,52 @@ static inline void d3d12_command_list_validate_heap_index(struct d3d12_command_l
 }
 #endif
 
+static inline void d3d12_command_list_set_descriptor_table_offset(struct d3d12_command_list *list,
+        struct vkd3d_pipeline_bindings *bindings, unsigned int index,
+        D3D12_GPU_DESCRIPTOR_HANDLE base_descriptor, uint32_t table_offset)
+{
+    const struct d3d12_root_signature *root_signature = bindings->root_signature;
+    bool changed;
+
+    changed = bindings->descriptor_tables[index] != table_offset;
+    bindings->descriptor_tables[index] = table_offset;
+
+    if (root_signature)
+    {
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+        /* This path is quite hot, so skip debug checks in release builds. */
+        d3d12_command_list_validate_heap_index(list, root_signature, index,
+            base_descriptor, table_offset);
+#endif
+
+        if (root_signature->descriptor_table_mask & (1ull << index))
+        {
+            /* A mapped table can change the shadow slot and the set of
+             * referenced views even when the application offset is unchanged. */
+            if (list->cmd.view_versions.mapped)
+                bindings->descriptor_table_dirty_mask = root_signature->descriptor_table_mask;
+            else if (changed)
+                bindings->descriptor_table_dirty_mask |= 1ull << index;
+        }
+        if (root_signature->hoist_info.table_mask & (1ull << index))
+        {
+            bindings->hoisted_descriptor_dirty_tables |= 1ull << index;
+            bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS;
+        }
+    }
+
+    VKD3D_BREADCRUMB_AUX32(index);
+    VKD3D_BREADCRUMB_AUX32(table_offset);
+    VKD3D_BREADCRUMB_COMMAND_STATE(ROOT_TABLE);
+}
+
 static inline void d3d12_command_list_set_descriptor_table_embedded(struct d3d12_command_list *list,
         struct vkd3d_pipeline_bindings *bindings, unsigned int index,
         D3D12_GPU_DESCRIPTOR_HANDLE base_descriptor,
         unsigned int cbv_srv_uav_size_log2,
         unsigned int sampler_size_log2)
 {
-    const struct d3d12_root_signature *root_signature = bindings->root_signature;
     uint32_t table_offset;
-    bool changed;
 
     assert(index < ARRAY_SIZE(bindings->descriptor_tables));
 
@@ -17988,38 +17980,13 @@ static inline void d3d12_command_list_set_descriptor_table_embedded(struct d3d12
 
     table_offset = d3d12_desc_heap_offset_from_embedded_gpu_handle(
             base_descriptor, cbv_srv_uav_size_log2, sampler_size_log2);
-    changed = bindings->descriptor_tables[index] != table_offset;
-    bindings->descriptor_tables[index] = table_offset;
-
-    if (root_signature)
-    {
-#ifdef VKD3D_ENABLE_BREADCRUMBS
-        /* This path is quite hot, so skip debug checks in release builds. */
-        d3d12_command_list_validate_heap_index(list, root_signature, index,
-            base_descriptor, table_offset);
-#endif
-
-        if ((root_signature->descriptor_table_mask & (1ull << index))
-                && (changed || list->cmd.view_versions.mapped))
-            bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
-        if (root_signature->hoist_info.table_mask & (1ull << index))
-        {
-            bindings->hoisted_descriptor_dirty_tables |= 1ull << index;
-            bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS;
-        }
-    }
-
-    VKD3D_BREADCRUMB_AUX32(index);
-    VKD3D_BREADCRUMB_AUX32(table_offset);
-    VKD3D_BREADCRUMB_COMMAND_STATE(ROOT_TABLE);
+    d3d12_command_list_set_descriptor_table_offset(list, bindings, index, base_descriptor, table_offset);
 }
 
 static inline void d3d12_command_list_set_descriptor_table(struct d3d12_command_list *list,
         struct vkd3d_pipeline_bindings *bindings, unsigned int index, D3D12_GPU_DESCRIPTOR_HANDLE base_descriptor)
 {
-    const struct d3d12_root_signature *root_signature = bindings->root_signature;
     uint32_t table_offset;
-    bool changed;
 
     /* Elden Ring seems to hit this in some cases.
      * It passes in UINT64_MAX in some cases which happens to be robust on native AMD/NV (but WARP crashes obviously).
@@ -18034,30 +18001,7 @@ static inline void d3d12_command_list_set_descriptor_table(struct d3d12_command_
 
     assert(index < ARRAY_SIZE(bindings->descriptor_tables));
     table_offset = d3d12_desc_heap_offset_from_gpu_handle(base_descriptor);
-    changed = bindings->descriptor_tables[index] != table_offset;
-    bindings->descriptor_tables[index] = table_offset;
-
-    if (root_signature)
-    {
-#ifdef VKD3D_ENABLE_BREADCRUMBS
-        /* This path is quite hot, so skip debug checks in release builds. */
-        d3d12_command_list_validate_heap_index(list, root_signature, index,
-            base_descriptor, table_offset);
-#endif
-
-        if ((root_signature->descriptor_table_mask & (1ull << index))
-                && (changed || list->cmd.view_versions.mapped))
-            bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
-        if (root_signature->hoist_info.table_mask & (1ull << index))
-        {
-            bindings->hoisted_descriptor_dirty_tables |= 1ull << index;
-            bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS;
-        }
-    }
-
-    VKD3D_BREADCRUMB_AUX32(index);
-    VKD3D_BREADCRUMB_AUX32(table_offset);
-    VKD3D_BREADCRUMB_COMMAND_STATE(ROOT_TABLE);
+    d3d12_command_list_set_descriptor_table_offset(list, bindings, index, base_descriptor, table_offset);
 }
 
 /* Poor man's templates :V */
@@ -21727,8 +21671,7 @@ static void d3d12_command_list_invalidate_dgc_push_data(
     if (!bindings->root_signature)
         return;
 
-    if (bindings->root_signature->descriptor_table_count)
-        bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
+    bindings->descriptor_table_dirty_mask = bindings->root_signature->descriptor_table_mask;
 
     bindings->root_descriptor_dirty_mask |=
             bindings->root_signature->root_descriptor_raw_va_mask;

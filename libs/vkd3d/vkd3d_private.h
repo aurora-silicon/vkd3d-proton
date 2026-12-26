@@ -3047,7 +3047,6 @@ bool d3d12_command_allocator_allocate_scratch_memory(struct d3d12_command_alloca
 enum vkd3d_pipeline_dirty_flag
 {
     VKD3D_PIPELINE_DIRTY_STATIC_SAMPLER_SET       = 0x00000001u,
-    VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS = 0x00000002u,
     VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS      = 0x00000004u,
     VKD3D_PIPELINE_DIRTY_INLINE_REDZONE           = 0x00000008u,
 };
@@ -3066,6 +3065,7 @@ struct vkd3d_pipeline_bindings
     uint32_t dirty_flags; /* vkd3d_pipeline_dirty_flags */
 
     uint32_t descriptor_tables[D3D12_MAX_ROOT_COST];
+    uint64_t descriptor_table_dirty_mask;
     uint64_t hoisted_descriptor_dirty_tables;
     uint64_t legacy_descriptor_set_dirty_mask;
 

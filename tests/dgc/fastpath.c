@@ -38,7 +38,6 @@ typedef uint64_t VkAccessFlags2;
 
 #define VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE (1u << 0)
 #define VKD3D_DYNAMIC_STATE_VIEWPORT (1u << 1)
-#define VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS (1u << 0)
 #define VKD3D_PIPELINE_DIRTY_STATIC_SAMPLER_SET (1u << 1)
 #define VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS (1u << 2)
 #define VKD3D_PIPELINE_DIRTY_INLINE_REDZONE (1u << 3)
@@ -213,7 +212,7 @@ struct vkd3d_execute_indirect_args
 
 struct d3d12_root_signature
 {
-    uint32_t descriptor_table_count;
+    uint64_t descriptor_table_mask;
     uint64_t root_descriptor_raw_va_mask;
     uint64_t root_descriptor_push_mask;
     uint64_t root_constant_mask;
@@ -229,6 +228,7 @@ struct vkd3d_pipeline_bindings
     uint32_t dirty_flags;
     uint64_t root_descriptor_dirty_mask;
     uint64_t root_constant_dirty_mask;
+    uint64_t descriptor_table_dirty_mask;
     uint64_t legacy_descriptor_set_dirty_mask;
 };
 
@@ -675,13 +675,13 @@ static void init_fixture(struct d3d12_device *dev, struct d3d12_command_allocato
     dev->vk_procs.vkCmdDispatch = fake_dispatch;
     dev->vk_procs.vkCmdPipelineBarrier2 = fake_barrier;
 
-    gfx_rs->descriptor_table_count = 2;
+    gfx_rs->descriptor_table_mask = 0x30ull;
     gfx_rs->root_descriptor_raw_va_mask = 0x4ull;
     gfx_rs->root_descriptor_push_mask = 0x8ull;
     gfx_rs->root_constant_mask = 0x3ull;
     gfx_rs->heap.redzone_style = VKD3D_ROOT_SIGNATURE_HEAP_REDZONE_STYLE_INLINE;
 
-    cs_rs->descriptor_table_count = 1;
+    cs_rs->descriptor_table_mask = 0x2ull;
     cs_rs->root_descriptor_raw_va_mask = 0x10ull;
     cs_rs->root_descriptor_push_mask = 0x20ull;
     cs_rs->root_constant_mask = 0x1ull;
@@ -766,11 +766,11 @@ static void test_zero_preprocess_fastpath_before_and_after_indirect_barrier(void
     /* Push data (constants, raw VA descriptors, table offsets, inline redzone) must be invalidated on both domains. */
     assert(list.graphics_bindings.root_constant_dirty_mask == gfx_rs.root_constant_mask);
     assert((list.graphics_bindings.root_descriptor_dirty_mask & gfx_rs.root_descriptor_raw_va_mask) == gfx_rs.root_descriptor_raw_va_mask);
-    assert(list.graphics_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS);
+    assert(list.graphics_bindings.descriptor_table_dirty_mask == gfx_rs.descriptor_table_mask);
     assert(list.graphics_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE);
     assert(list.compute_bindings.root_constant_dirty_mask == cs_rs.root_constant_mask);
     assert((list.compute_bindings.root_descriptor_dirty_mask & cs_rs.root_descriptor_raw_va_mask) == cs_rs.root_descriptor_raw_va_mask);
-    assert(list.compute_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS);
+    assert(list.compute_bindings.descriptor_table_dirty_mask == cs_rs.descriptor_table_mask);
     assert(list.compute_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE);
     assert((list.compute_bindings.root_descriptor_dirty_mask & cs_rs.root_descriptor_push_mask) == 0);
 
