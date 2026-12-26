@@ -33,6 +33,7 @@ struct allocation
 };
 struct d3d12_resource
 {
+    uint32_t buffer_binding_pending;
     struct allocation mem;
     unsigned flags, heap_flags, buffer;
     struct
@@ -50,7 +51,7 @@ struct d3d12_resource
     } *heap;
 };
 #define vkd3d_memory_order_acquire __ATOMIC_ACQUIRE
-static uint32_t vkd3d_atomic_uint32_load_explicit(uint32_t *target, int order)
+static uint32_t vkd3d_atomic_uint32_load_explicit(const uint32_t *target, int order)
 {
     return __atomic_load_n(target, order);
 }
@@ -273,6 +274,9 @@ static void test_placed_texture_va(void)
     buf.desc.Width = 1024;
     assert(!cp_reflection_buffer(&buf, 0x900000, 64));
     buf.res.va = 0x500000;
+    buf.buffer_binding_pending = 1;
+    assert(!cp_reflection_buffer(&buf, 0x500400, 64));
+    buf.buffer_binding_pending = 0;
     assert(!cp_reflection_buffer(&buf, 0x500200, 64));
     assert(cp_reflection_buffer(&buf, 0x500400, 64));
 }

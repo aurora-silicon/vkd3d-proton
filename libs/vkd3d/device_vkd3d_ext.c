@@ -1023,6 +1023,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_dxvk_interop_device_GetVulkanResourceInfo
 
     if (resource_impl->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
     {
+        HRESULT hr;
+        if (FAILED(hr = d3d12_resource_ensure_buffer(resource_impl)))
+            return hr;
         *vk_handle = (UINT64)resource_impl->res.vk_buffer;
         *buffer_offset = (UINT64)resource_impl->mem.offset;
 

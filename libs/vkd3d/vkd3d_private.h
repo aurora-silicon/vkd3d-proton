@@ -1085,6 +1085,7 @@ struct d3d12_heap
     struct vkd3d_memory_allocation allocation;
     pthread_mutex_t global_buffer_lock;
     uint32_t global_buffer_ready;
+    uint32_t has_sparse_buffer_mappings;
 
     priority_info priority;
 
@@ -1239,6 +1240,7 @@ struct d3d12_resource
     struct vkd3d_memory_allocation private_mem;
     struct vkd3d_unique_resource res;
     D3DKMT_HANDLE kmt_local;
+    uint32_t buffer_binding_pending;
 
     struct d3d12_heap *heap;
 
@@ -1269,6 +1271,16 @@ struct d3d12_resource
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
 };
+
+HRESULT d3d12_resource_bind_placed_buffer(struct d3d12_resource *resource);
+
+static inline HRESULT d3d12_resource_ensure_buffer(struct d3d12_resource *resource)
+{
+    if (VKD3D_EXPECT_FALSE(vkd3d_atomic_uint32_load_explicit(&resource->buffer_binding_pending,
+            vkd3d_memory_order_acquire)))
+        return d3d12_resource_bind_placed_buffer(resource);
+    return S_OK;
+}
 
 static inline bool d3d12_resource_is_buffer(const struct d3d12_resource *resource)
 {
@@ -4687,7 +4699,8 @@ static inline void vkd3d_breadcrumb_buffer(
         struct d3d12_command_list *list, const struct d3d12_resource *resource)
 {
     VKD3D_BREADCRUMB_TAG("BufferDesc [VkBuffer VA, SuballocatedOffset, Cookie, GlobalCookie, Size, Flags]");
-    VKD3D_BREADCRUMB_AUX64(resource->mem.resource.va);
+    VKD3D_BREADCRUMB_AUX64(vkd3d_atomic_uint32_load_explicit(&resource->buffer_binding_pending,
+            vkd3d_memory_order_acquire) ? 0 : resource->mem.resource.va);
     VKD3D_BREADCRUMB_AUX64(resource->mem.offset);
     VKD3D_BREADCRUMB_COOKIE(resource->res.cookie.index);
     VKD3D_BREADCRUMB_COOKIE(resource->mem.resource.cookie.index);
