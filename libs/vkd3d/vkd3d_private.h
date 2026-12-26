@@ -3994,12 +3994,14 @@ struct vkd3d_queue
     VkQueueFlags vk_queue_flags;
     uint32_t timestamp_bits;
     uint32_t virtual_queue_count;
+    uint32_t sparse_queue_count;
 
     pthread_mutex_t command_queue_mutex;
     struct d3d12_command_queue **command_queues;
     size_t command_queue_size;
     size_t command_queue_count;
 
+    pthread_mutex_t wait_mutex;
     VkSemaphoreSubmitInfo *wait_semaphores;
     size_t wait_semaphores_size;
     uint32_t wait_count;
@@ -4151,6 +4153,7 @@ enum vkd3d_wait_semaphore_flags
 {
     VKD3D_WAIT_SEMAPHORES_EXTERNAL        = (1u << 0),
     VKD3D_WAIT_SEMAPHORES_SERIALIZING     = (1u << 1),
+    VKD3D_WAIT_SEMAPHORES_SPARSE_INIT     = (1u << 2),
 };
 
 struct vkd3d_fence_virtual_wait
@@ -4193,6 +4196,7 @@ struct d3d12_command_queue
     D3D12_COMMAND_QUEUE_DESC desc;
 
     struct vkd3d_queue *vkd3d_queue;
+    struct vkd3d_queue *sparse_vkd3d_queue;
     /* VK_OUT_OF_BAND_QUEUE_TYPE_MAX_ENUM_NV indicates this is not an out-of-band queue. */
     VkOutOfBandQueueTypeNV out_of_band_queue_type;
 
@@ -6301,6 +6305,8 @@ struct vkd3d_queue_family_info *d3d12_device_get_vkd3d_queue_family(struct d3d12
 struct vkd3d_queue *d3d12_device_allocate_vkd3d_queue(struct vkd3d_queue_family_info *queue_family,
         struct d3d12_command_queue *command_queue);
 void d3d12_device_unmap_vkd3d_queue(struct vkd3d_queue *queue, struct d3d12_command_queue *command_queue);
+struct vkd3d_queue *d3d12_device_allocate_sparse_vkd3d_queue(struct d3d12_device *device);
+void d3d12_device_unmap_sparse_vkd3d_queue(struct vkd3d_queue *queue);
 bool d3d12_device_is_uma(struct d3d12_device *device, bool *coherent);
 void d3d12_device_mark_as_removed(struct d3d12_device *device, HRESULT reason,
         const char *message, ...) VKD3D_PRINTF_FUNC(3, 4);
