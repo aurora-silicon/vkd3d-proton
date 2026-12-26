@@ -7585,8 +7585,35 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(struct d3d12_com
 
     if (state_mask == D3D12_RESOURCE_STATE_COMMON)
     {
-        *stages |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        *access |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        if (resource && d3d12_resource_is_texture(resource) &&
+                !(resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))
+        {
+            /* Per D3D12 Common State Promotion, non-simultaneous textures can only
+             * implicitly promote from COMMON to COPY_SOURCE, COPY_DEST, and (when
+             * DENY_SHADER_RESOURCE is not set) PIXEL/NON_PIXEL_SHADER_RESOURCE.
+             * Keeping a symmetric, non-empty stage set on both sides of COMMON also
+             * preserves Vulkan 1.3+ execution and memory dependency chaining across
+             * X -> COMMON -> Y transitions for all texture states (including RTV/DSV/UAV). */
+            *stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
+            *access |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            if (!(resource->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+                    queue_shader_stages)
+            {
+                *stages |= queue_shader_stages;
+                *access |= VK_ACCESS_2_SHADER_READ_BIT;
+            }
+        }
+        else if (!(vk_queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)))
+        {
+            /* Pure transfer/COPY queues only support transfer stages and accesses. */
+            *stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
+            *access |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        }
+        else
+        {
+            *stages |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            *access |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        }
     }
 
     while (state_mask)
@@ -16794,10 +16821,48 @@ static void d3d12_command_list_subsume_pending_uav_dst_barrier(struct d3d12_comm
     }
 }
 
-static void d3d12_command_list_add_aliasing_barrier(struct d3d12_command_list *list,
-        struct d3d12_command_list_barrier_batch *batch, const struct d3d12_resource *after)
+static VkPipelineStageFlags2 vk_texture_aliasing_stages(struct d3d12_command_list *list,
+        const struct d3d12_resource *resource, VkQueueFlags vk_queue_flags)
 {
+    VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_COPY_BIT;
+
+    if (vk_queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+        stages |= VK_PIPELINE_STAGE_2_CLEAR_BIT;
+
+    if (vk_queue_flags & VK_QUEUE_GRAPHICS_BIT)
+    {
+        stages |= VK_PIPELINE_STAGE_2_RESOLVE_BIT;
+
+        if ((resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
+                d3d12_device_prefers_render_pass_resolves(list->device))
+            stages |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+        if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            stages |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+
+        if (resource->vrs_view != VK_NULL_HANDLE &&
+                list->device->device_info.fragment_shading_rate_features.attachmentFragmentShadingRate)
+            stages |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+    }
+
+    if (!(resource->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+            (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        stages |= vk_command_list_queue_shader_stages(list, vk_queue_flags);
+
+    return stages;
+}
+
+static void d3d12_command_list_add_aliasing_barrier(struct d3d12_command_list *list,
+        struct d3d12_command_list_barrier_batch *batch,
+        const struct d3d12_resource *before, const struct d3d12_resource *after)
+{
+    VkPipelineStageFlags2 src_stages, dst_stages;
     VkAccessFlags2 alias_dst_access;
+
+    src_stages = (before && d3d12_resource_is_texture(before))
+            ? vk_texture_aliasing_stages(list, before, list->vk_queue_flags)
+            : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
     /* Aliasing barriers in D3D12 are extremely weird and don't behave like you would expect.
      * For buffer aliasing, it is basically a global memory barrier, but for images it gets
@@ -16811,31 +16876,40 @@ static void d3d12_command_list_add_aliasing_barrier(struct d3d12_command_list *l
          * etc. In all those cases we will handle UNDEFINED layouts. Making memory visible is redundant at this stage,
          * since memory only needs to be available to perform transition away from UNDEFINED.
          * Thus, at the very least, we need srcAccessMask to be correct in the aliasing barrier.
+         * Keep dstStageMask scoped to all valid stages for the aliased texture (never NONE) so
+         * subsequent activation commands and layout transitions chain reliably.
          * Do not consume clear_uav tracking here: dstAccessMask stays 0, so pending ClearUAV
-         * visibility for unrelated resources remains tracked while ALL_COMMANDS + MEMORY_WRITE
+         * visibility for unrelated resources remains tracked while src_stages + MEMORY_WRITE
          * still makes any prior ClearUAV writes on the aliased memory available. */
+        dst_stages = vk_texture_aliasing_stages(list, after, list->vk_queue_flags);
         alias_dst_access = 0;
     }
     else
     {
+        dst_stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         alias_dst_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
 
-        /* ALL_COMMANDS(MEMORY_WRITE) -> ALL_COMMANDS(MEMORY_READ | MEMORY_WRITE) strictly subsumes
-         * any pending deferred UAV destination barriers and pending ClearUAV visibility. */
+        /* Subsume pending deferred UAV destination barriers covered by src_stages -> ALL_COMMANDS.
+         * Only clear unrelated pending ClearUAV tracking when src_stages covers both CLEAR_BIT
+         * and COMPUTE_SHADER_BIT (or ALL_COMMANDS_BIT). */
         d3d12_command_list_subsume_pending_uav_dst_barrier(list,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, alias_dst_access);
-        list->cmd.clear_uav.num_pending_image_clears = 0;
-        list->cmd.clear_uav.has_clear_command = false;
-        list->cmd.clear_uav.has_shader_command = false;
-        list->cmd.clear_uav.has_global_barrier = false;
+                src_stages, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                dst_stages, alias_dst_access);
+        if ((src_stages & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)) &&
+                (src_stages & (VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)))
+        {
+            list->cmd.clear_uav.num_pending_image_clears = 0;
+            list->cmd.clear_uav.has_clear_command = false;
+            list->cmd.clear_uav.has_shader_command = false;
+            list->cmd.clear_uav.has_global_barrier = false;
+        }
     }
 
     list->cmd.clear_uav.has_visible_clear_stage = false;
 
     d3d12_command_list_barrier_batch_add_global_transition(list, batch,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, alias_dst_access);
+            src_stages, VK_ACCESS_2_MEMORY_WRITE_BIT,
+            dst_stages, alias_dst_access);
 }
 
 static bool d3d12_command_list_has_pending_uav_dst_overlap(const struct d3d12_command_list *list,
@@ -17915,7 +17989,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                     if (!before || d3d12_resource_is_texture(before))
                         d3d12_command_list_flush_clears(list, before, NULL);
 
-                    d3d12_command_list_add_aliasing_barrier(list, &batch, after);
+                    d3d12_command_list_add_aliasing_barrier(list, &batch, before, after);
 
                     /* Update staging copies of aliased images before the current barrier batch gets submitted */
                     d3d12_command_list_flush_subresource_updates(list);

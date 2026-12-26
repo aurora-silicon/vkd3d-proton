@@ -101,6 +101,7 @@ class ExplicitBarriers(unittest.TestCase):
             extract(self.command_text, r"^static bool d3d12_command_list_barrier_batch_add_buffer_transition\([^;]*?\n\{.*?^\}"),
             extract(self.command_text, r"^static void d3d12_command_list_barrier_batch_add_global_transition\([^;]*?\n\{.*?^\}"),
             extract(self.command_text, r"^static void d3d12_command_list_subsume_pending_uav_dst_barrier\([^;]*?\n\{.*?^\}"),
+            extract(self.command_text, r"^static VkPipelineStageFlags2 vk_texture_aliasing_stages\([^;]*?\n\{.*?^\}"),
             extract(self.command_text, r"^static void d3d12_command_list_add_aliasing_barrier\([^;]*?\n\{.*?^\}"),
             extract(self.command_text, r"^static D3D12_BARRIER_SYNC d3d12_barrier_expand_sync\(.*?^\}"),
             extract(self.command_text, r"^static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier\(.*?^\}"),
