@@ -8370,7 +8370,6 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateStateObject(d3d12_device_ifa
         struct d3d12_rt_state_object *state;
         if (FAILED(hr = d3d12_rt_state_object_create(device, desc, NULL, &state)))
             return hr;
-        vkd3d_atomic_uint32_store_explicit(&device->device_has_rt_pipelines, 1, vkd3d_memory_order_release);
         return return_interface(&state->ID3D12StateObject_iface, &IID_ID3D12StateObject, iid, state_object);
     }
 }
@@ -8455,8 +8454,6 @@ static void STDMETHODCALLTYPE d3d12_device_GetRaytracingAccelerationStructurePre
         memset(info, 0, sizeof(*info));
         return;
     }
-
-    vkd3d_atomic_uint32_store_explicit(&device->device_has_rtas, 1, vkd3d_memory_order_release);
 
     if (desc->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY)
     {

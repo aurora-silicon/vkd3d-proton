@@ -3587,6 +3587,9 @@ struct d3d12_command_list_sequence
     bool synced_deferred_rt_pipeline;
     bool synced_deferred_rtas;
     bool synced_deferred_stream_output;
+    bool executed_rt_pipeline;
+    bool executed_rtas;
+    bool executed_stream_output;
 
     struct d3d12_command_list_clear_uav_tracking clear_uav;
 
