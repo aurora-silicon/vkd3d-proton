@@ -2666,9 +2666,38 @@ static D3D12_RESOURCE_DESC * STDMETHODCALLTYPE d3d12_resource_GetDesc(d3d12_reso
     return resource_desc;
 }
 
+HRESULT d3d12_resource_bind_placed_buffer(struct d3d12_resource *resource)
+{
+    struct d3d12_heap *heap = resource->heap;
+    HRESULT hr;
+
+    if (FAILED(hr = d3d12_heap_ensure_global_buffer(heap)))
+    {
+        /* GPU access may first be requested by a void command or descriptor API. */
+        d3d12_device_mark_as_removed(resource->device, hr, "Failed to bind placed upload buffer.");
+        return hr;
+    }
+
+    /* Map may be concurrent. Publish only the GPU fields, leaving the CPU
+     * pointer, offset and backing allocation untouched. */
+    pthread_mutex_lock(&heap->global_buffer_lock);
+    if (vkd3d_atomic_uint32_load_explicit(&resource->buffer_binding_pending, vkd3d_memory_order_relaxed))
+    {
+        resource->res.vk_buffer = resource->mem.resource.vk_buffer = heap->allocation.resource.vk_buffer;
+        resource->res.va = resource->mem.resource.va = heap->allocation.resource.va + resource->mem.offset;
+        resource->mem.flags = heap->allocation.flags;
+        vkd3d_atomic_uint32_store_explicit(&resource->buffer_binding_pending, 0, vkd3d_memory_order_release);
+    }
+    pthread_mutex_unlock(&heap->global_buffer_lock);
+    return S_OK;
+}
+
 static D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE d3d12_resource_GetGPUVirtualAddress(d3d12_resource_iface *iface)
 {
     struct d3d12_resource *resource = impl_from_ID3D12Resource2(iface);
+
+    if (FAILED(d3d12_resource_ensure_buffer(resource)))
+        return 0;
 
     TRACE("iface %p, va #%"PRIx64"\n", iface, resource->res.va);
 
@@ -4761,7 +4790,22 @@ HRESULT d3d12_resource_create_placed(struct d3d12_device *device, const D3D12_RE
         required_size = desc->Width;
     }
 
-    if (!d3d12_resource_is_texture(object) || (object->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY))
+    /* A whole-heap upload buffer can be just a CPU window on tiles of a
+     * reserved buffer. Map already has the right pointer. Avoid aliasing the
+     * sparse VA with a direct VkBuffer until the placement itself sees GPU
+     * use. Both views must continue to share exactly the same memory. */
+    if (d3d12_resource_is_buffer(object) && !heap_offset && required_size == heap->desc.SizeInBytes &&
+            !desc->Flags && initial_state == D3D12_RESOURCE_STATE_COMMON &&
+            heap->desc.Properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD &&
+            !(heap->desc.Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) &&
+            heap->allocation.cpu_address &&
+            vkd3d_atomic_uint32_load_explicit(&heap->has_sparse_buffer_mappings, vkd3d_memory_order_relaxed) &&
+            !vkd3d_atomic_uint32_load_explicit(&heap->global_buffer_ready, vkd3d_memory_order_acquire))
+    {
+        vkd3d_memory_allocation_slice_without_buffer(&object->mem, &heap->allocation, heap_offset, required_size);
+        object->buffer_binding_pending = 1;
+    }
+    else if (!d3d12_resource_is_texture(object) || (object->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY))
     {
         if (FAILED(hr = d3d12_heap_ensure_global_buffer(heap)))
             goto fail;
@@ -7470,6 +7514,8 @@ void d3d12_desc_create_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
     if (resource)
     {
         is_buffer = d3d12_resource_is_buffer(resource);
+        if (is_buffer && FAILED(d3d12_resource_ensure_buffer(resource)))
+            return;
     }
     else if (desc)
     {
@@ -7498,6 +7544,8 @@ void d3d12_desc_create_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
     if (resource)
     {
         is_buffer = d3d12_resource_is_buffer(resource);
+        if (is_buffer && FAILED(d3d12_resource_ensure_buffer(resource)))
+            return;
     }
     else if (desc)
     {
@@ -7526,6 +7574,8 @@ void d3d12_desc_create_srv(vkd3d_cpu_descriptor_va_t desc_va,
     if (resource)
     {
         is_buffer = d3d12_resource_is_buffer(resource);
+        if (is_buffer && FAILED(d3d12_resource_ensure_buffer(resource)))
+            return;
     }
     else if (desc)
     {

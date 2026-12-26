@@ -501,6 +501,7 @@ struct vkd3d_format
 
 struct d3d12_resource
 {
+    uint32_t buffer_binding_pending;
     struct
     {
         D3D12_RESOURCE_DIMENSION Dimension;
@@ -939,6 +940,15 @@ static void test_buffer_barrier_batching_and_chaining(void)
     d3d12_command_list_barrier_batch_end(&cl, &batch);
     assert(g_call_count == 1 && g_calls[0].buf_count == 1 && g_calls[0].mem_count == 0);
     assert(g_calls[0].buf[0].srcStageMask == (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+
+    /* A deferred placement has no usable direct binding until publication. */
+    d3d12_command_list_barrier_batch_init(&batch);
+    placed_a.buffer_binding_pending = 1;
+    assert(!d3d12_command_list_barrier_batch_add_buffer_transition(&cl, &batch, &placed_a, 0, VK_WHOLE_SIZE,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
+    assert(!batch.buffer_barrier_count && batch.memory_barrier_count == 1);
+    placed_a.buffer_binding_pending = 0;
 
     /* Fallbacks to global memory barrier on invalid/image-only/chaining-image-access/overflow. */
     d3d12_command_list_barrier_batch_init(&batch);

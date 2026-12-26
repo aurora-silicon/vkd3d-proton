@@ -6867,3 +6867,90 @@ void test_lazy_heap_global_buffer(void)
 
     destroy_test_context(&context);
 }
+
+void test_sparse_mapped_upload_heap(void)
+{
+    const UINT64 size = 4ull << 20;
+    const UINT last = size / sizeof(uint32_t) - 1;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options = {0};
+    D3D12_RESOURCE_BARRIER alias = {0};
+    D3D12_RESOURCE_DESC buffer = {0};
+    struct test_context_desc desc = {0};
+    D3D12_HEAP_DESC heap_desc = {0};
+    ID3D12Resource *tiled, *placed, *other;
+    D3D12_GPU_VIRTUAL_ADDRESS va;
+    struct resource_readback rb;
+    struct test_context context;
+    D3D12_RANGE no_reads = {0};
+    uint32_t *mapped;
+    ID3D12Heap *heap;
+    HRESULT hr;
+
+    desc.no_render_target = desc.no_pipeline = desc.no_root_signature = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    ID3D12Device_CheckFeatureSupport(context.device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+    if (!options.TiledResourcesTier || !device_supports_gpu_upload_heap(context.device))
+    {
+        skip("Tiled resources and GPU upload heaps are required.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    heap_desc.SizeInBytes = size;
+    heap_desc.Properties.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    hr = ID3D12Device_CreateHeap(context.device, &heap_desc, &IID_ID3D12Heap, (void **)&heap);
+    ok(hr == S_OK, "Failed to create upload heap, hr %#x.\n", (int)hr);
+
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = size;
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    hr = ID3D12Device_CreateReservedResource(context.device, &buffer,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, NULL, &IID_ID3D12Resource, (void **)&tiled);
+    ok(hr == S_OK, "Failed to create reserved buffer, hr %#x.\n", (int)hr);
+    ID3D12CommandQueue_UpdateTileMappings(context.queue, tiled, 1, NULL, NULL,
+            heap, 1, NULL, NULL, NULL, D3D12_TILE_MAPPING_FLAG_NONE);
+
+    hr = ID3D12Device_CreatePlacedResource(context.device, heap, 0, &buffer,
+            D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&placed);
+    ok(hr == S_OK, "Failed to create placed buffer, hr %#x.\n", (int)hr);
+    hr = ID3D12Device_CreatePlacedResource(context.device, heap, 0, &buffer,
+            D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&other);
+    ok(hr == S_OK, "Failed to create second placed buffer, hr %#x.\n", (int)hr);
+    hr = ID3D12Resource_Map(placed, 0, &no_reads, (void **)&mapped);
+    ok(hr == S_OK, "Failed to map placed buffer, hr %#x.\n", (int)hr);
+
+    /* The reserved buffer must see writes without first querying a GPU VA. */
+    mapped[0] = 0x12345678;
+    mapped[last] = 0x87654321;
+    get_buffer_readback_with_command_list(tiled, DXGI_FORMAT_R32_UINT, &rb, context.queue, context.list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 0x12345678, "Wrong first tiled word.\n");
+    ok(get_readback_uint(&rb, last, 0, 0) == 0x87654321, "Wrong last tiled word.\n");
+    release_resource_readback(&rb);
+    reset_command_list(context.list, context.allocator);
+
+    /* CopyBufferRegion is the first direct GPU use. Keep the CPU map live. */
+    alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    alias.Aliasing.pResourceBefore = tiled;
+    alias.Aliasing.pResourceAfter = placed;
+    ID3D12GraphicsCommandList_ResourceBarrier(context.list, 1, &alias);
+    mapped[0] = 0xabcdef01;
+    get_buffer_readback_with_command_list(placed, DXGI_FORMAT_R32_UINT, &rb, context.queue, context.list);
+    ok(get_readback_uint(&rb, 0, 0, 0) == 0xabcdef01, "Wrong first placed word.\n");
+    ok(get_readback_uint(&rb, last, 0, 0) == 0x87654321, "Wrong last placed word.\n");
+    release_resource_readback(&rb);
+    ID3D12Resource_Unmap(placed, 0, NULL);
+
+    va = ID3D12Resource_GetGPUVirtualAddress(placed);
+    ok(va && !(va % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT), "Unexpected VA %#"PRIx64".\n", va);
+    ok(ID3D12Resource_GetGPUVirtualAddress(other) == va, "Overlapping placed buffers must share VA.\n");
+
+    ID3D12Resource_Release(other);
+    ID3D12Resource_Release(placed);
+    ID3D12Resource_Release(tiled);
+    ID3D12Heap_Release(heap);
+    destroy_test_context(&context);
+}

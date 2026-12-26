@@ -9393,7 +9393,8 @@ static bool cp_reflection_buffer(const struct d3d12_resource *x, uint64_t va, ui
     if (!cp_reflection_valid(x) || !va || !bytes)
         return false;
     if (d3d12_resource_is_buffer(x))
-        return x->res.va && cp_reflection_range(x->res.va, x->desc.Width, va, bytes);
+        return !vkd3d_atomic_uint32_load_explicit(&x->buffer_binding_pending, vkd3d_memory_order_acquire) &&
+                x->res.va && cp_reflection_range(x->res.va, x->desc.Width, va, bytes);
     if (!x->heap || (x->heap_flags & D3D12_HEAP_FLAG_DENY_BUFFERS))
         return true;
     /* Placed textures do not populate mem.resource.va because explicit heap
@@ -11720,6 +11721,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_
     src_resource = impl_from_ID3D12Resource(src);
     assert(d3d12_resource_is_buffer(src_resource));
 
+    if (FAILED(d3d12_resource_ensure_buffer(dst_resource)) ||
+            FAILED(d3d12_resource_ensure_buffer(src_resource)))
+        return;
+
     cp_view_copy(list, dst_resource, src_resource, dst_offset, src_offset, byte_count);
     if (list->cmd.reflections.stage && list->cmd.reflections.stage < 10)
     {
@@ -12524,6 +12529,10 @@ static bool d3d12_command_list_init_copy_texture_region(struct d3d12_command_lis
 
     dst_resource = impl_from_ID3D12Resource(dst->pResource);
     src_resource = impl_from_ID3D12Resource(src->pResource);
+
+    if (FAILED(d3d12_resource_ensure_buffer(dst_resource)) ||
+            FAILED(d3d12_resource_ensure_buffer(src_resource)))
+        return false;
 
     if (list->type == D3D12_COMMAND_LIST_TYPE_COPY)
     {
@@ -13610,6 +13619,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
     dst_resource = impl_from_ID3D12Resource(dst);
     src_resource = impl_from_ID3D12Resource(src);
 
+    if (FAILED(d3d12_resource_ensure_buffer(dst_resource)) ||
+            FAILED(d3d12_resource_ensure_buffer(src_resource)))
+        return;
+
     if (list->type == D3D12_COMMAND_LIST_TYPE_COPY)
     {
         if (!(dst_resource->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE) ||
@@ -14104,6 +14117,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
 
     tiled_res = impl_from_ID3D12Resource(tiled_resource);
     linear_res = impl_from_ID3D12Resource(buffer);
+
+    if (FAILED(d3d12_resource_ensure_buffer(linear_res)))
+        return;
 
     if (list->type == D3D12_COMMAND_LIST_TYPE_COPY)
     {
@@ -16174,6 +16190,7 @@ static bool d3d12_command_list_barrier_batch_add_buffer_transition(
         return true;
 
     if (!resource || !d3d12_resource_is_buffer(resource) ||
+            vkd3d_atomic_uint32_load_explicit(&resource->buffer_binding_pending, vkd3d_memory_order_acquire) ||
             resource->res.vk_buffer == VK_NULL_HANDLE ||
             ((srcAccessMask | dstAccessMask) & image_only_access))
     {
@@ -21273,6 +21290,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
         return;
     }
 
+    if (FAILED(d3d12_resource_ensure_buffer(buffer)))
+        return;
+
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
     if (is_cpu_accessible_heap(&buffer->heap_properties))
         list->cmd.wrote_host_readable = true;
@@ -21336,6 +21356,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
     d3d12_command_list_flush_dgc_batch(list);
 
     if (resource && (aligned_buffer_offset & 0x7))
+        return;
+
+    if (resource && FAILED(d3d12_resource_ensure_buffer(resource)))
         return;
 
     /* It's possible to set the same predication state twice, but the underlying memory could have changed
@@ -22401,6 +22424,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
     struct vkd3d_scratch_allocation scratch;
     uint32_t unrolled_stride;
     unsigned int i;
+
+    if (FAILED(d3d12_resource_ensure_buffer(arg_impl)) ||
+            (count_impl && FAILED(d3d12_resource_ensure_buffer(count_impl))))
+        return;
 
     list->cmd.cp_view_started = true;
     if (list->cmd.reflections.stage && list->cmd.reflections.stage < 10)
@@ -23662,6 +23689,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresourceRegion(d3d12_
 
     dst_resource = impl_from_ID3D12Resource(dst);
     src_resource = impl_from_ID3D12Resource(src);
+
+    if (FAILED(d3d12_resource_ensure_buffer(dst_resource)) ||
+            FAILED(d3d12_resource_ensure_buffer(src_resource)))
+        return;
 
     if (is_cpu_accessible_heap(&dst_resource->heap_properties))
         list->cmd.wrote_host_readable = true;
@@ -27933,6 +27964,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     D3D12_TILE_RANGE_FLAGS range_flag;
     UINT range_size, range_offset;
     size_t bind_infos_size = 0;
+    bool maps_memory = false;
     VkDeviceSize heap_offset;
 
     TRACE("iface %p, resource %p, region_count %u, region_coords %p, "
@@ -28049,6 +28081,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
                         goto fail;
                     }
 
+                    maps_memory = true;
                     bind->vk_memory = memory_heap->allocation.device_allocation.vk_memory;
                     bind->vk_offset = memory_heap->allocation.offset + memory_heap->allocation.realignment_offset + heap_offset;
                 }
@@ -28082,6 +28115,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
         ERR("Failed to allocate bind order array.\n");
         goto fail;
     }
+
+    /* A mapped upload heap may also have a placed buffer used only for Map.
+     * Remember this use as a hint, never as a guarantee of a live mapping. */
+    if (maps_memory && d3d12_resource_is_buffer(res) &&
+            memory_heap->desc.Properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD)
+        vkd3d_atomic_uint32_store_explicit(&memory_heap->has_sparse_buffer_mappings, 1, vkd3d_memory_order_relaxed);
 
     d3d12_resource_incref(res);
     d3d12_command_queue_add_submission(command_queue, &sub);
