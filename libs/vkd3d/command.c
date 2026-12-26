@@ -579,6 +579,15 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
         return hresult_from_errno(rc);
     }
 
+    if ((rc = pthread_mutex_init(&object->wait_mutex, NULL)))
+    {
+        ERR("Failed to initialize mutex, error %d.\n", rc);
+        pthread_mutex_destroy(&object->command_queue_mutex);
+        pthread_mutex_destroy(&object->mutex);
+        vkd3d_free(object);
+        return hresult_from_errno(rc);
+    }
+
     object->vk_family_index = family_index;
     object->vk_queue_index = queue_index;
     object->vk_queue_flags = properties->queueFlags;
@@ -689,6 +698,7 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
 fail_free_command_pool:
     VK_CALL(vkDestroyCommandPool(device->vk_device, object->barrier_pool, NULL));
 fail_destroy_mutex:
+    pthread_mutex_destroy(&object->wait_mutex);
     pthread_mutex_destroy(&object->mutex);
     pthread_mutex_destroy(&object->command_queue_mutex);
     vkd3d_free(object);
@@ -714,8 +724,10 @@ void vkd3d_set_queue_out_of_band(struct d3d12_device *device, struct vkd3d_queue
 void vkd3d_queue_drain(struct vkd3d_queue *queue, struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkSemaphoreSubmitInfo *wait_semaphores = NULL;
     VkSemaphoreSubmitInfo signal_semaphore;
     VkSubmitInfo2 submit_desc;
+    uint32_t wait_count = 0u;
     VkResult vr = VK_SUCCESS;
     VkQueue vk_queue;
 
@@ -725,7 +737,18 @@ void vkd3d_queue_drain(struct vkd3d_queue *queue, struct d3d12_device *device)
         return;
     }
 
+    pthread_mutex_lock(&queue->wait_mutex);
     if (queue->wait_count)
+    {
+        wait_semaphores = queue->wait_semaphores;
+        wait_count = queue->wait_count;
+        queue->wait_semaphores = NULL;
+        queue->wait_semaphores_size = 0;
+        queue->wait_count = 0u;
+    }
+    pthread_mutex_unlock(&queue->wait_mutex);
+
+    if (wait_count)
     {
         memset(&signal_semaphore, 0, sizeof(signal_semaphore));
         signal_semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
@@ -735,13 +758,15 @@ void vkd3d_queue_drain(struct vkd3d_queue *queue, struct d3d12_device *device)
 
         memset(&submit_desc, 0, sizeof(submit_desc));
         submit_desc.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-        submit_desc.waitSemaphoreInfoCount = queue->wait_count;
-        submit_desc.pWaitSemaphoreInfos = queue->wait_semaphores;
+        submit_desc.waitSemaphoreInfoCount = wait_count;
+        submit_desc.pWaitSemaphoreInfos = wait_semaphores;
         submit_desc.signalSemaphoreInfoCount = 1;
         submit_desc.pSignalSemaphoreInfos = &signal_semaphore;
 
         if ((vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit_desc, VK_NULL_HANDLE))) < 0)
             ERR("Failed to submit queue(s), vr %d.\n", vr);
+
+        vkd3d_free(wait_semaphores);
     }
 
     if (vr == VK_SUCCESS)
@@ -750,7 +775,6 @@ void vkd3d_queue_drain(struct vkd3d_queue *queue, struct d3d12_device *device)
             WARN("Failed to wait for queue, vr %d.\n", vr);
     }
 
-    queue->wait_count = 0u;
     vkd3d_queue_release(queue);
 }
 
@@ -761,6 +785,7 @@ void vkd3d_queue_destroy(struct vkd3d_queue *queue, struct d3d12_device *device)
     VK_CALL(vkDestroyCommandPool(device->vk_device, queue->barrier_pool, NULL));
     VK_CALL(vkDestroySemaphore(device->vk_device, queue->submission_timeline, NULL));
 
+    pthread_mutex_destroy(&queue->wait_mutex);
     pthread_mutex_destroy(&queue->mutex);
     pthread_mutex_destroy(&queue->command_queue_mutex);
     vkd3d_free(queue->command_queues);
@@ -825,9 +850,9 @@ static void vkd3d_queue_add_wait_locked(struct vkd3d_queue *queue, VkSemaphore s
 
 void vkd3d_queue_add_wait(struct vkd3d_queue *queue, VkSemaphore semaphore, uint64_t value)
 {
-    pthread_mutex_lock(&queue->mutex);
+    pthread_mutex_lock(&queue->wait_mutex);
     vkd3d_queue_add_wait_locked(queue, semaphore, value);
-    pthread_mutex_unlock(&queue->mutex);
+    pthread_mutex_unlock(&queue->wait_mutex);
 }
 
 static void vkd3d_queue_update_observed_cpu_timeline(struct vkd3d_queue *queue, uint64_t timeline)
@@ -3707,7 +3732,9 @@ struct vkd3d_queue *d3d12_device_allocate_vkd3d_queue(struct vkd3d_queue_family_
 
     for (i = 1; i < queue_family->queue_count; i++)
     {
-        if (queue_family->queues[i]->virtual_queue_count < queue->virtual_queue_count)
+        if (queue_family->queues[i]->virtual_queue_count < queue->virtual_queue_count ||
+                (queue_family->queues[i]->virtual_queue_count == queue->virtual_queue_count &&
+                 queue_family->queues[i]->sparse_queue_count < queue->sparse_queue_count))
             queue = queue_family->queues[i];
     }
 
@@ -3747,6 +3774,100 @@ void d3d12_device_unmap_vkd3d_queue(struct vkd3d_queue *queue, struct d3d12_comm
         }
     }
 
+    pthread_mutex_unlock(&queue->command_queue_mutex);
+}
+
+struct vkd3d_queue *d3d12_device_allocate_sparse_vkd3d_queue(struct d3d12_device *device)
+{
+    struct vkd3d_queue_family_info *queue_family = device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING];
+    struct vkd3d_queue *reserved_queue = NULL;
+    struct vkd3d_queue *best = NULL;
+    bool has_primary_command_queue = false;
+    unsigned int i;
+
+    if (!queue_family || !queue_family->queue_count)
+        return NULL;
+
+    for (i = 0; i < queue_family->queue_count; i++)
+        pthread_mutex_lock(&queue_family->queues[i]->command_queue_mutex);
+
+    /* When sparse binding shares the graphics family and no primary command
+     * queue has been created on it yet, leave one idle queue untouched so a
+     * future DIRECT queue does not contend with blocking sparse binds. */
+    if (queue_family == device->queue_families[VKD3D_QUEUE_FAMILY_GRAPHICS] &&
+            queue_family->queue_count > 1)
+    {
+        for (i = 0; i < queue_family->queue_count; i++)
+        {
+            if (queue_family->queues[i]->command_queue_count > 0)
+            {
+                has_primary_command_queue = true;
+                break;
+            }
+        }
+
+        if (!has_primary_command_queue)
+        {
+            for (i = 0; i < queue_family->queue_count; i++)
+            {
+                struct vkd3d_queue *q = queue_family->queues[i];
+                if (q->virtual_queue_count == 0 && q->sparse_queue_count == 0)
+                {
+                    reserved_queue = q;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (i = 0; i < queue_family->queue_count; i++)
+    {
+        struct vkd3d_queue *q = queue_family->queues[i];
+        bool q_has_cq, best_has_cq;
+
+        if (q == reserved_queue)
+            continue;
+
+        if (!best)
+        {
+            best = q;
+            continue;
+        }
+
+        q_has_cq = q->command_queue_count > 0;
+        best_has_cq = best->command_queue_count > 0;
+
+        if (q_has_cq != best_has_cq)
+        {
+            if (!q_has_cq)
+                best = q;
+        }
+        else if (q->sparse_queue_count != best->sparse_queue_count)
+        {
+            if (q->sparse_queue_count < best->sparse_queue_count)
+                best = q;
+        }
+        else if (q->virtual_queue_count < best->virtual_queue_count)
+        {
+            best = q;
+        }
+    }
+
+    if (!best)
+        best = queue_family->queues[0];
+
+    best->sparse_queue_count++;
+
+    for (i = 0; i < queue_family->queue_count; i++)
+        pthread_mutex_unlock(&queue_family->queues[i]->command_queue_mutex);
+
+    return best;
+}
+
+void d3d12_device_unmap_sparse_vkd3d_queue(struct vkd3d_queue *queue)
+{
+    pthread_mutex_lock(&queue->command_queue_mutex);
+    queue->sparse_queue_count--;
     pthread_mutex_unlock(&queue->command_queue_mutex);
 }
 
@@ -27809,6 +27930,8 @@ VKD3D_METHODENTRY_NONSTATIC(ULONG) d3d12_command_queue_Release(ID3D12CommandQueu
         d3d12_command_queue_submit_stop(command_queue);
 
         pthread_join(command_queue->submission_thread, NULL);
+        if (command_queue->sparse_vkd3d_queue)
+            d3d12_device_unmap_sparse_vkd3d_queue(command_queue->sparse_vkd3d_queue);
         pthread_mutex_destroy(&command_queue->queue_lock);
         pthread_cond_destroy(&command_queue->queue_cond);
 
@@ -29310,15 +29433,44 @@ static void d3d12_command_queue_gather_wait_semaphores_locked(struct d3d12_comma
             submit_info->waitSemaphoreInfoCount,
             submit_info->pWaitSemaphoreInfos);
 
-    if (wait_flags & VKD3D_WAIT_SEMAPHORES_EXTERNAL)
+    if (wait_flags & (VKD3D_WAIT_SEMAPHORES_EXTERNAL | VKD3D_WAIT_SEMAPHORES_SPARSE_INIT))
     {
-        /* Add global waits from the physical queue as well. This is safe as long
-         * as the caller submits pending waits inside the same locked scope. */
-        d3d12_command_queue_add_wait_semaphores(command_queue,
-                command_queue->vkd3d_queue->wait_count,
-                command_queue->vkd3d_queue->wait_semaphores);
+        struct vkd3d_queue *vkd3d_queue = command_queue->vkd3d_queue;
 
-        command_queue->vkd3d_queue->wait_count = 0u;
+        pthread_mutex_lock(&vkd3d_queue->wait_mutex);
+        if (wait_flags & VKD3D_WAIT_SEMAPHORES_EXTERNAL)
+        {
+            /* Add global waits from the physical queue as well. This is safe as long
+             * as the caller submits pending waits inside the same locked scope. */
+            d3d12_command_queue_add_wait_semaphores(command_queue,
+                    vkd3d_queue->wait_count,
+                    vkd3d_queue->wait_semaphores);
+
+            vkd3d_queue->wait_count = 0u;
+        }
+        else if (command_queue->device->sparse_init_timeline)
+        {
+            VkSemaphore sparse_init = command_queue->device->sparse_init_timeline;
+            uint32_t i, j;
+
+            for (i = 0, j = 0; i < vkd3d_queue->wait_count; i++)
+            {
+                if (vkd3d_queue->wait_semaphores[i].semaphore == sparse_init)
+                {
+                    d3d12_command_queue_add_wait_semaphores(command_queue, 1,
+                            &vkd3d_queue->wait_semaphores[i]);
+                }
+                else
+                {
+                    if (j < i)
+                        vkd3d_queue->wait_semaphores[j] = vkd3d_queue->wait_semaphores[i];
+                    j++;
+                }
+            }
+
+            vkd3d_queue->wait_count = j;
+        }
+        pthread_mutex_unlock(&vkd3d_queue->wait_mutex);
     }
 
     if ((wait_flags & VKD3D_WAIT_SEMAPHORES_SERIALIZING) && command_queue->serializing_semaphore_signaled)
@@ -30794,7 +30946,9 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
     queue = command_queue->vkd3d_queue;
 
     if (!(queue->vk_queue_flags & VK_QUEUE_SPARSE_BINDING_BIT))
-        queue_sparse = command_queue->device->internal_sparse_queue;
+        queue_sparse = command_queue->sparse_vkd3d_queue
+                ? command_queue->sparse_vkd3d_queue
+                : command_queue->device->internal_sparse_queue;
     else
         queue_sparse = queue;
 
@@ -31117,7 +31271,7 @@ static void *d3d12_command_queue_submission_worker_main(void *userdata)
             char tag[64];
             snprintf(tag, sizeof(tag), "SPARSE %p", submission.bind_sparse.dst_resource);
             cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, tag);
-            d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_EXTERNAL);
+            d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_SPARSE_INIT);
 
             d3d12_command_queue_bind_sparse(queue, submission.bind_sparse.mode,
                     submission.bind_sparse.dst_resource, submission.bind_sparse.src_resource,
@@ -31187,6 +31341,8 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
         queue->desc.NodeMask = 0x1;
 
     queue->vkd3d_queue = d3d12_device_allocate_vkd3d_queue(family_info, queue);
+    if (!(queue->vkd3d_queue->vk_queue_flags & VK_QUEUE_SPARSE_BINDING_BIT))
+        queue->sparse_vkd3d_queue = d3d12_device_allocate_sparse_vkd3d_queue(device);
     queue->out_of_band_queue_type = VK_OUT_OF_BAND_QUEUE_TYPE_MAX_ENUM_NV;
     queue->submissions = NULL;
     queue->submissions_count = 0;
@@ -31252,6 +31408,8 @@ fail_create_semaphore:
 fail_pthread_cond:
     pthread_mutex_destroy(&queue->queue_lock);
 fail:
+    if (queue->sparse_vkd3d_queue)
+        d3d12_device_unmap_sparse_vkd3d_queue(queue->sparse_vkd3d_queue);
     d3d12_device_unmap_vkd3d_queue(queue->vkd3d_queue, queue);
     return hr;
 }
