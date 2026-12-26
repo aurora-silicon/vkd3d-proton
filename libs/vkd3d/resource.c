@@ -8091,26 +8091,38 @@ static void vkd3d_create_buffer_uav(vkd3d_cpu_descriptor_va_t desc_va, struct d3
             get_info.data.pStorageTexelBuffer = &addr_info;
             addr_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
             addr_info.pNext = NULL;
-            addr_info.address = d.view->info.buffer.va;
-            addr_info.range = d.view->info.buffer.range;
-            addr_info.format = vkd3d_internal_get_vk_format(device, d.view->info.buffer.dxgi_format);
 
-            if (addr_info.format == VK_FORMAT_UNDEFINED)
+            if (d3d12_device_use_typed_uav_counter(device) && counter_resource)
             {
-                /* If we really intended to emit raw buffers, the fallback will be inferred as R32_UINT. */
-                if (is_byte_address)
-                {
-                    addr_info.format = VK_FORMAT_R32_UINT;
-                }
-                else
-                {
-                    addr_info.format = vkd3d_internal_get_vk_format(device,
-                            vkd3d_structured_uav_to_texel_buffer_dxgi_format(stride));
+                assert(d3d12_resource_is_buffer(counter_resource));
+                assert(stride);
+                addr_info.address = counter_resource->res.va + counter_offset;
+                addr_info.range = sizeof(uint32_t);
+                addr_info.format = VK_FORMAT_R32_UINT;
+            }
+            else
+            {
+                addr_info.address = d.view->info.buffer.va;
+                addr_info.range = d.view->info.buffer.range;
+                addr_info.format = vkd3d_internal_get_vk_format(device, d.view->info.buffer.dxgi_format);
 
-                    if (!addr_info.format)
+                if (addr_info.format == VK_FORMAT_UNDEFINED)
+                {
+                    /* If we really intended to emit raw buffers, the fallback will be inferred as R32_UINT. */
+                    if (is_byte_address)
                     {
-                        addr_info.address = 0u;
-                        addr_info.range = VK_WHOLE_SIZE;
+                        addr_info.format = VK_FORMAT_R32_UINT;
+                    }
+                    else
+                    {
+                        addr_info.format = vkd3d_internal_get_vk_format(device,
+                                vkd3d_structured_uav_to_texel_buffer_dxgi_format(stride));
+
+                        if (!addr_info.format)
+                        {
+                            addr_info.address = 0u;
+                            addr_info.range = VK_WHOLE_SIZE;
+                        }
                     }
                 }
             }
@@ -8156,7 +8168,8 @@ static void vkd3d_create_buffer_uav(vkd3d_cpu_descriptor_va_t desc_va, struct d3
         assert(d3d12_resource_is_buffer(counter_resource));
         assert(stride);
 
-        uav_counter_address = counter_resource->res.va + counter_offset;
+        if (!d3d12_device_use_typed_uav_counter(device))
+            uav_counter_address = counter_resource->res.va + counter_offset;
 
         /* This is used to denote that a counter descriptor is present, irrespective of underlying descriptor type. */
         descriptor_qa_flags |= VKD3D_DESCRIPTOR_QA_TYPE_RAW_VA_BIT;

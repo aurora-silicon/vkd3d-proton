@@ -776,21 +776,19 @@ static void d3d12_root_signature_init_srv_uav_binding(struct d3d12_root_signatur
         struct vkd3d_shader_resource_binding *binding,
         struct vkd3d_shader_resource_binding *out_bindings_base, uint32_t *out_index)
 {
-    /* Always true if not using heap */
-    bool uses_typed_uav_counter = root_signature->device->bindless_state.heap.uav_counter_embedded_offset == 0;
     struct vkd3d_bindless_state *bindless_state = &root_signature->device->bindless_state;
     enum vkd3d_bindless_set_flag range_flag;
 
     range_flag = vkd3d_bindless_set_flag_from_descriptor_range_type(range_type);
     binding->flags = VKD3D_SHADER_BINDING_FLAG_BINDLESS | VKD3D_SHADER_BINDING_FLAG_AUX_BUFFER;
 
-    if (d3d12_device_use_embedded_mutable_descriptors(root_signature->device) &&
-            uses_typed_uav_counter && range_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
+    if (d3d12_device_use_typed_uav_counter(root_signature->device) &&
+            range_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
     {
-        /* If we're relying on embedded mutable descriptors we have to be a bit careful with aliasing raw VAs.
-         * With application bugs in play, it's somewhat easy to end up aliasing a true texel buffer
-         * descriptor and raw VA descriptor. Avoid this scenario by pretending the AUX_BUFFER texel buffers
-         * and normal texel buffers are one and the same. This is robust against many kinds of hypothetical app bugs:
+        /* Reuse the typed STORAGE_TEXEL_BUFFER slot for UAV counters instead of emitting
+         * PhysicalStorageBuffer pointers via raw_va_aux_buffer. This avoids raw VA aliasing
+         * with embedded mutable descriptors and eliminates BDA counter writes on descriptor
+         * buffers while remaining robust against many kinds of hypothetical app bugs:
          * - App creates RWStructuredBuffer without counter: Counter will point to base address of the RWStructuredBuffer.
          * - App creates texel buffer: Counter will point to the texel buffer itself.
          * - NULL resource: Implicitly handled without shader magic.
@@ -8768,6 +8766,17 @@ static uint32_t vkd3d_bindless_state_get_bindless_flags(struct d3d12_device *dev
         flags |= VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED;
     }
 
+    /* When using descriptor buffers with separate raw SSBO and typed storage texel buffer
+     * slots (no typed offset buffer and no single-set mutable aliasing), store UAV atomic
+     * counters directly as 4-byte R32_UINT STORAGE_TEXEL_BUFFER descriptors instead of
+     * PhysicalStorageBuffer pointers in raw_va_aux_buffer. */
+    if (d3d12_device_uses_descriptor_buffers(device) &&
+            (flags & VKD3D_BINDLESS_RAW_SSBO) &&
+            !(flags & (VKD3D_BINDLESS_MUTABLE_TYPE_RAW_SSBO | VKD3D_TYPED_OFFSET_BUFFER)))
+    {
+        flags |= VKD3D_BINDLESS_TYPED_UAV_COUNTER;
+    }
+
     return flags;
 }
 
@@ -9034,6 +9043,9 @@ static HRESULT vkd3d_bindless_state_init_heap(struct vkd3d_bindless_state *bindl
 
     bindless_state->flags |= VKD3D_BINDLESS_MUTABLE_EMBEDDED | VKD3D_BINDLESS_HEAP | VKD3D_BINDLESS_RAW_SSBO |
             VKD3D_RAW_VA_ROOT_DESCRIPTOR_SRV_UAV | VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV;
+
+    if (bindless_state->heap.uav_counter_embedded_offset == 0)
+        bindless_state->flags |= VKD3D_BINDLESS_TYPED_UAV_COUNTER;
 
     INFO("VK_EXT_descriptor_heap enabled (%zu / %zu size, raw uav counter %s).\n",
         bindless_state->cbv_srv_uav_size,
