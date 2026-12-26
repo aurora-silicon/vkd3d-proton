@@ -6268,7 +6268,7 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
 
     graphics->stage_flags = vkd3d_pipeline_state_desc_get_shader_stages(desc);
     if (so_desc->NumEntries)
-        vkd3d_atomic_uint32_store_explicit(&device->device_has_stream_output, 1, vkd3d_memory_order_release);
+        vkd3d_atomic_uint32_store_explicit(&device->device_has_stream_output, 1, vkd3d_memory_order_seq_cst);
     /* Defer taking ref-count until completion. */
     state->device = device;
     graphics->stage_count = 0;
