@@ -96,6 +96,7 @@ void test_check_feature_support(void)
     D3D12_FEATURE_DATA_FEATURE_LEVELS feature_levels;
     D3D12_FEATURE_DATA_ROOT_SIGNATURE root_signature;
     D3D_FEATURE_LEVEL max_supported_feature_level;
+    D3D12_FEATURE_DATA_ARCHITECTURE1 architecture1;
     D3D12_FEATURE_DATA_ARCHITECTURE architecture;
     D3D12_FEATURE_DATA_FORMAT_INFO format_info;
     unsigned int expected_plane_count;
@@ -155,6 +156,37 @@ void test_check_feature_support(void)
             architecture.CacheCoherentUMA, architecture.UMA);
     trace("UMA %#x, cache coherent UMA %#x, tile based renderer %#x.\n",
             architecture.UMA, architecture.CacheCoherentUMA, architecture.TileBasedRenderer);
+
+#if !defined(_WIN32) || defined(VKD3D_FORCE_UTILS_WRAPPER)
+    {
+        VkPhysicalDeviceDriverPropertiesKHR properties;
+
+        if (get_driver_properties(device, &properties))
+        {
+            if (!strcmp(properties.driverName, "Borealis") || properties.driverID == VK_DRIVER_ID_MESA_HONEYKRISP
+                    || properties.driverID == VK_DRIVER_ID_MESA_TURNIP)
+                ok(architecture.TileBasedRenderer, "Expected a tile-based renderer on %s.\n", properties.driverName);
+            else if (properties.driverID == VK_DRIVER_ID_MESA_RADV
+                    || properties.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+                ok(!architecture.TileBasedRenderer, "Unexpected tile-based renderer on %s.\n", properties.driverName);
+        }
+    }
+#endif
+
+    memset(&architecture1, 0, sizeof(architecture1));
+    hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_ARCHITECTURE1,
+            &architecture1, sizeof(architecture1));
+    ok(hr == S_OK || (!is_vkd3d_proton_device(device) && hr == E_INVALIDARG), "Got unexpected hr %#x.\n", (int)hr);
+    if (SUCCEEDED(hr))
+    {
+        ok(architecture1.TileBasedRenderer == architecture.TileBasedRenderer,
+                "Got tile-based renderer %#x, expected %#x.\n",
+                architecture1.TileBasedRenderer, architecture.TileBasedRenderer);
+        ok(architecture1.UMA == architecture.UMA, "Got UMA %#x, expected %#x.\n", architecture1.UMA, architecture.UMA);
+        ok(architecture1.CacheCoherentUMA == architecture.CacheCoherentUMA,
+                "Got cache coherent UMA %#x, expected %#x.\n",
+                architecture1.CacheCoherentUMA, architecture.CacheCoherentUMA);
+    }
 
     if (ID3D12Device_GetNodeCount(device) == 1)
     {
@@ -1915,21 +1947,21 @@ void test_destruction_notifier_interfaces(void)
     unsigned int i;
     HRESULT hr;
 
-    IUnknown** const tests[] =
+    const void *const tests[] =
     {
-        (IUnknown**)&command_allocator,
-        (IUnknown**)&command_list,
-        (IUnknown**)&command_queue,
-        (IUnknown**)&command_signature,
-        (IUnknown**)&descriptor_heap,
-        (IUnknown**)&device,
-        (IUnknown**)&fence,
-        (IUnknown**)&heap,
-        (IUnknown**)&pipeline,
-        (IUnknown**)&pipeline_library,
-        (IUnknown**)&query_heap,
-        (IUnknown**)&resource,
-        (IUnknown**)&root_signature,
+        &command_allocator,
+        &command_list,
+        &command_queue,
+        &command_signature,
+        &descriptor_heap,
+        &device,
+        &fence,
+        &heap,
+        &pipeline,
+        &pipeline_library,
+        &query_heap,
+        &resource,
+        &root_signature,
     };
 
     if (!(device = create_device()))
@@ -2032,8 +2064,11 @@ void test_destruction_notifier_interfaces(void)
 
     for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
-        IUnknown* iface = *tests[i];
+        IUnknown *iface;
 
+        /* The slots have different interface pointer types. Reading them
+         * through IUnknown ** can hide the store to device from the loop. */
+        memcpy(&iface, tests[i], sizeof(iface));
         vkd3d_test_set_context("Test %u", i);
 
         if (!iface)

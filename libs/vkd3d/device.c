@@ -5016,9 +5016,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(d3d12_device_i
                 return E_INVALIDARG;
             }
 
-            WARN("Assuming device does not support tile based rendering.\n");
-            data->TileBasedRenderer = FALSE;
-
+            data->TileBasedRenderer = device->device_info.tile_based_renderer;
             data->UMA = d3d12_device_is_uma(device, &coherent);
             data->CacheCoherentUMA = data->UMA ? coherent : FALSE;
 
@@ -5234,9 +5232,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CheckFeatureSupport(d3d12_device_i
                 return E_INVALIDARG;
             }
 
-            WARN("Assuming device does not support tile based rendering.\n");
-            data->TileBasedRenderer = FALSE;
-
+            data->TileBasedRenderer = device->device_info.tile_based_renderer;
             data->UMA = d3d12_device_is_uma(device, &coherent);
             data->CacheCoherentUMA = data->UMA ? coherent : FALSE;
             data->IsolatedMMU = TRUE; /* Appears to be true Windows drivers */

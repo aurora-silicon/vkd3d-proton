@@ -805,10 +805,14 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
         device->workarounds.quirks.global_quirks |= VKD3D_SHADER_QUIRK_IGNORE_PRIMITIVE_SHADING_RATE;
     }
 
-    /* IMRs should not have this workaround enabled or else perf will drop.
-     * Technically, this isn't really a workaround as much as a speed hack on IMR. */
-    switch (device->device_info.vulkan_1_2_properties.driverID)
+    /* Keep the architecture independent of render-pass policy and debug
+     * overrides. The native Borealis ID has its own queue policy below. */
+    switch ((uint32_t)device->device_info.vulkan_1_2_properties.driverID)
     {
+        case VKD3D_DRIVER_ID_AURORA_BOREALIS:
+            device->device_info.tile_based_renderer = true;
+            break;
+
         case VK_DRIVER_ID_IMAGINATION_PROPRIETARY:
         case VK_DRIVER_ID_QUALCOMM_PROPRIETARY:
         case VK_DRIVER_ID_ARM_PROPRIETARY:
@@ -816,9 +820,11 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
         case VK_DRIVER_ID_MESA_TURNIP:
         case VK_DRIVER_ID_MESA_V3DV:
         case VK_DRIVER_ID_MESA_PANVK:
-        case VK_DRIVER_ID_SAMSUNG_PROPRIETARY:
         case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:
         case VK_DRIVER_ID_MESA_HONEYKRISP:
+            device->device_info.tile_based_renderer = true;
+            /* fall through */
+        case VK_DRIVER_ID_SAMSUNG_PROPRIETARY:
             device->workarounds.tiler_renderpass_barriers = true;
             /* If the GPU can take advantage of tiling, we should aim for suspend resume properly.
              * Treat this as a performance workaround (it kinda is, since it'll slow down CPU recording speed as a result). */
