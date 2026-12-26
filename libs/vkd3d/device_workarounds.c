@@ -842,10 +842,13 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
 
     if (d3d12_device_uses_borealis_queue_policy(device))
     {
-        /* Use render-pass-local barriers instead of suspending rendering
-         * across command lists. Set them under either Borealis driver ID,
-         * since only the Honeykrisp ID enables them above. */
-        device->workarounds.tiler_renderpass_barriers = true;
+        /* Keep the architecture marked as a tiler under either Borealis driver
+         * ID. Borealis orders overlapping render passes, deferred clears, empty
+         * VDM-to-CDM clears, and MSAA resolves across command buffers and
+         * submits internally, so vkd3d-proton does not need per-render-pass
+         * attachment barriers or cross-command-list suspend/resume. */
+        device->device_info.tile_based_renderer = true;
+        device->workarounds.tiler_renderpass_barriers = false;
         device->workarounds.tiler_suspend_resume = false;
         /* Borealis only compresses storage images where storage stores keep
          * the compression metadata valid over arbitrary prior contents, so
@@ -854,7 +857,7 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
          * disable_simultaneous_uav_compression still select the uncompressed
          * path in resource.c. */
         device->workarounds.borealis_uav_compression = true;
-        INFO("Using the Borealis queue policy, render-pass barriers and explicit image layouts.\n");
+        INFO("Using the Borealis queue policy and explicit image layouts.\n");
     }
 
     /* Apple GPUs order fragment shader interlocks by covered sample, so Borealis

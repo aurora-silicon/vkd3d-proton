@@ -15,6 +15,7 @@ import unittest
 TESTS = Path(__file__).resolve().parent
 REPO = TESTS.parent
 COMMAND_C = REPO / "libs" / "vkd3d" / "command.c"
+WORKAROUNDS_C = REPO / "libs" / "vkd3d" / "device_workarounds.c"
 
 
 def extract(text, pattern):
@@ -109,6 +110,14 @@ class ExplicitBarriers(unittest.TestCase):
         ])
 
         self.run_fixture("explicit_barriers", code)
+
+    def test_borealis_tiler_workarounds(self):
+        workarounds_text = WORKAROUNDS_C.read_text()
+        code = "".join([
+            extract(workarounds_text, r"^bool d3d12_device_uses_borealis_queue_policy\(.*?^\}"),
+            extract(workarounds_text, r"^void d3d12_device_init_workarounds\(.*?^\}"),
+        ])
+        self.run_fixture("borealis_workarounds", code)
 
     def test_initial_transitions(self):
         header = (COMMAND_C.parent / "vkd3d_private.h").read_text()

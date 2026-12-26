@@ -345,6 +345,7 @@ struct d3d12_device
         {
             uint32_t maxIndirectSequenceCount;
         } device_generated_commands_properties;
+        bool tile_based_renderer;
     } device_info;
     uint32_t live_omitted_dgc_preprocess_cls;
     struct
@@ -858,6 +859,23 @@ static void test_nonzero_preprocess_and_tiler_batch_guard(void)
     /* Case 3: Non-zero preprocess after indirect barrier on tiler_renderpass_barriers -> skips dgc_batch. */
     init_fixture(&dev, &alloc, &meta, &list, &pso, &gfx_rs, &cs_rs);
     dev.workarounds.tiler_renderpass_barriers = true;
+    dev.workarounds.tiler_suspend_resume = false;
+    list.cmd.vk_post_indirect_barrier_commands = list.cmd.vk_command_buffer;
+    spy.preprocess_size_explicit = 4096;
+    spy.preprocess_size_implicit = 4096;
+
+    d3d12_command_list_execute_indirect_state_template_dgc(&list, &sig, 16,
+            &arg_buf, 0, NULL, 0, VKD3D_DGC_MODE_APPLICATION_CALL, 0, 0);
+
+    assert(list.dgc_batch.draws_count == 0);
+    assert(spy.execute_calls == 1);
+    assert(spy.last_is_preprocessed == VK_FALSE);
+
+    /* Case 4: Non-zero preprocess after indirect barrier on tile_based_renderer with
+     * tiler_renderpass_barriers == false (Borealis) -> still skips dgc_batch. */
+    init_fixture(&dev, &alloc, &meta, &list, &pso, &gfx_rs, &cs_rs);
+    dev.device_info.tile_based_renderer = true;
+    dev.workarounds.tiler_renderpass_barriers = false;
     dev.workarounds.tiler_suspend_resume = false;
     list.cmd.vk_post_indirect_barrier_commands = list.cmd.vk_command_buffer;
     spy.preprocess_size_explicit = 4096;

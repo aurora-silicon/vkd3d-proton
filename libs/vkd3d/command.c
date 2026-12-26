@@ -22304,6 +22304,7 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
      * no-op preprocess pass and preprocess->indirect barrier). */
     if (!list->predication.va && dgc_mode == VKD3D_DGC_MODE_APPLICATION_CALL &&
         !preprocess_is_zero &&
+        !list->device->device_info.tile_based_renderer &&
         !list->device->workarounds.tiler_suspend_resume &&
         !list->device->workarounds.tiler_renderpass_barriers &&
         !explicit_preprocess && list->state && list->state->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE)

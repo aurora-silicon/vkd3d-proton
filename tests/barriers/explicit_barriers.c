@@ -1537,6 +1537,15 @@ static void test_pending_uav_flush_and_renderpass_hygiene(void)
     assert(g_call_count == 1);
     assert(g_calls[0].mem[0].srcStageMask == VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
 
+    /* When tiler_renderpass_barriers is disabled (Borealis), sync_tiler_renderpass_writes is a no-op
+     * even when color and depth attachments are active. */
+    dev.workarounds.tiler_renderpass_barriers = false;
+    rp_info.pDepthAttachment = &color_att;
+    reset_recorded_calls();
+    d3d12_command_list_sync_tiler_renderpass_writes(&cl, &rp_info);
+    assert(g_call_count == 0);
+    dev.workarounds.tiler_renderpass_barriers = true;
+
     /* decay_optimal_dsv_resource never uses ALL_COMMANDS_BIT. */
     memset(&dsv, 0, sizeof(dsv));
     dsv.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
