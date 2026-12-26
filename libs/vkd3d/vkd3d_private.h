@@ -3873,7 +3873,8 @@ void d3d12_command_list_register_clear_uav_pending(
 
 static inline bool d3d12_command_list_clear_uav_pending(struct d3d12_command_list *list)
 {
-    return list->cmd.clear_uav.num_pending_image_clears != 0;
+    /* Buffer clears, and any clear recorded after one, are only tracked by has_global_barrier. */
+    return list->cmd.clear_uav.num_pending_image_clears != 0 || list->cmd.clear_uav.has_global_barrier;
 }
 
 #define VKD3D_DESCRIPTOR_HEAP_META_PUSH_DATA_OFFSET 64
