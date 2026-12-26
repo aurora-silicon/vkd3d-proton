@@ -4806,6 +4806,7 @@ static inline void vkd3d_breadcrumb_buffer_copy(
  * - EMBEDDED (implied by heap)
  * - EMBEDDED_PACKED_METADATA (affects metadata layout just like for descriptor buffer)
  * - HEAP (if we opted into heap)
+ * - TYPED_UAV_COUNTER (unless uav_counter_embedded_offset != 0)
  */
 enum vkd3d_bindless_flags
 {
@@ -4822,6 +4823,7 @@ enum vkd3d_bindless_flags
     VKD3D_BINDLESS_MUTABLE_EMBEDDED_PACKED_METADATA = (1u << 10),
     VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED     = (1u << 11),
     VKD3D_BINDLESS_HEAP                             = (1u << 12),
+    VKD3D_BINDLESS_TYPED_UAV_COUNTER                = (1u << 13),
 };
 
 #define VKD3D_BINDLESS_SET_MAX_EXTRA_BINDINGS 8
@@ -6492,6 +6494,11 @@ static inline bool d3d12_device_use_descriptor_heap(const struct d3d12_device *d
 static inline bool d3d12_device_use_embedded_mutable_descriptors(const struct d3d12_device *device)
 {
     return (device->bindless_state.flags & VKD3D_BINDLESS_MUTABLE_EMBEDDED) != 0;
+}
+
+static inline bool d3d12_device_use_typed_uav_counter(const struct d3d12_device *device)
+{
+    return (device->bindless_state.flags & VKD3D_BINDLESS_TYPED_UAV_COUNTER) != 0;
 }
 
 struct d3d12_desc_split_metadata
