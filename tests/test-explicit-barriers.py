@@ -29,6 +29,38 @@ class ExplicitBarriers(unittest.TestCase):
     def setUpClass(cls):
         cls.command_text = COMMAND_C.read_text()
 
+    def test_query_reset_hazards(self):
+        header = (COMMAND_C.parent / "vkd3d_private.h").read_text()
+        memory = (REPO / "libs" / "vkd3d-common" / "memory.c").read_text()
+        types = "".join([
+            extract(header, r"^enum vkd3d_query_range_flag\n\{.*?^\};"),
+            extract(header, r"^struct vkd3d_query_range\n\{.*?^\};"),
+            extract(header, r"^struct vkd3d_query_ranges\n\{.*?^\};"),
+        ])
+        code = "".join([
+            extract(memory, r"^bool vkd3d_array_reserve\(.*?^\}"),
+            extract(self.command_text, r"^static bool vkd3d_find_query\(.*?^\}"),
+            extract(self.command_text, r"^static bool d3d12_command_list_find_query\(.*?^\}"),
+            extract(self.command_text, r"^static void vkd3d_insert_query_range\(.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_insert_query_range\(.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_read_query_range\(.*?^\}"),
+            extract(self.command_text, r"^bool d3d12_command_list_reset_query\(.*?^\}"),
+            extract(self.command_text, r"^static bool vkd3d_query_ranges_overlap\(.*?^\}"),
+            extract(self.command_text, r"^static bool vkd3d_merge_query_ranges\(.*?^\}"),
+            extract(self.command_text, r"^static bool vkd3d_submission_has_query_reset_hazard\(.*?^\}"),
+        ])
+
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / "query_types.h").write_text(types)
+            (out / "functions.h").write_text(code)
+            cc = shlex.split(os.environ.get("CC", "cc"))
+            flags = shlex.split(os.environ.get("CFLAGS", "-O1"))
+            source = TESTS / "barriers" / "query_resets.c"
+            subprocess.run([*cc, *flags, "-std=c11", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
+                            "-I", directory, str(source), "-o", str(out / "query_resets")], check=True)
+            subprocess.run([str(out / "query_resets")], cwd=out, check=True)
+
     def test_explicit_barriers(self):
         code = "".join([
             extract(self.command_text, r"^static void d3d12_command_list_mark_omitted_feature_stage\(.*?^\}"),

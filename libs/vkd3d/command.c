@@ -28201,118 +28201,131 @@ fail:
     vkd3d_free(sub.bind_sparse.bind_infos);
 }
 
-static void vkd3d_union_query_range(struct vkd3d_query_ranges *out_ranges,
-        VkQueryPool vk_pool, uint32_t index, uint32_t count)
+static bool vkd3d_query_ranges_overlap(const struct vkd3d_query_range *a, const struct vkd3d_query_range *b)
 {
-    const struct vkd3d_query_range *range;
-    size_t hi = (size_t)index + count;
-    size_t lo = index;
-    size_t pos;
+    return a->vk_pool == b->vk_pool &&
+            a->index < (uint64_t)b->index + b->count && b->index < (uint64_t)a->index + a->count;
+}
 
-    vkd3d_find_query(out_ranges->ranges, out_ranges->count, vk_pool, index, &pos);
+/* Each command list already orders its accesses by (pool, index). Merge adjacent
+ * groups in submission order so that only resets in the right group can move
+ * ahead of accesses in the left. Keep overlapping reads as separate entries. */
+static bool vkd3d_merge_query_ranges(ID3D12CommandList * const *lists, unsigned int count,
+        struct vkd3d_query_range *dst, struct vkd3d_query_range *tmp, size_t *range_count)
+{
+    const struct vkd3d_query_range *access = NULL, *reset = NULL, *range;
+    const struct d3d12_command_list *list;
+    size_t left, right, i, j, k;
 
-    while (lo < hi)
+    if (count == 1)
     {
-        if (pos < out_ranges->count && out_ranges->ranges[pos].vk_pool == vk_pool)
+        list = d3d12_command_list_from_iface(lists[0]);
+        *range_count = list->query_ranges.count;
+        for (i = 0; i < *range_count; i++)
         {
-            range = &out_ranges->ranges[pos];
-            if (lo >= range->index)
-            {
-                lo = max(lo, (size_t)range->index + range->count);
-                pos += 1;
-            }
-            else
-            {
-                size_t range_end = min(hi, (size_t)range->index);
-                vkd3d_insert_query_range(&pos, vk_pool, lo, range_end - lo, 0, out_ranges);
-                lo = range_end;
-            }
+            dst[i] = list->query_ranges.ranges[i];
+            if (!list->cmd.vk_query_reset_commands)
+                dst[i].flags = 0;
+        }
+        return false;
+    }
+
+    if (vkd3d_merge_query_ranges(lists, count / 2, tmp, dst, &left) ||
+            vkd3d_merge_query_ranges(lists + count / 2, count - count / 2, tmp + left, dst + left, &right))
+        return true;
+
+    /* Walk backwards. The nearest start already seen on the opposite side
+     * suffices, even for nested ranges. A later read never moves, but must
+     * remain visible as an access to resets in subsequent groups. */
+    *range_count = left + right;
+    i = left;
+    j = k = left + right;
+    while (k)
+    {
+        if (j == left || (i && (tmp[i - 1].vk_pool > tmp[j - 1].vk_pool ||
+                (tmp[i - 1].vk_pool == tmp[j - 1].vk_pool && tmp[i - 1].index >= tmp[j - 1].index))))
+        {
+            access = range = &tmp[--i];
+            if (reset && vkd3d_query_ranges_overlap(access, reset))
+                return true;
         }
         else
         {
-            vkd3d_insert_query_range(&pos, vk_pool, lo, hi - lo, 0, out_ranges);
-            lo = hi;
+            range = &tmp[--j];
+            if (range->flags & VKD3D_QUERY_RANGE_GPU_RESET)
+            {
+                reset = range;
+                if (access && vkd3d_query_ranges_overlap(access, reset))
+                    return true;
+            }
         }
+
+        dst[--k] = *range;
     }
+
+    return false;
 }
 
 static bool vkd3d_submission_has_query_reset_hazard(
         UINT command_list_count, ID3D12CommandList * const *command_lists)
 {
-    unsigned int active_command_buffers = 0;
-    bool has_gpu_reset = false;
-    struct vkd3d_query_ranges ranges;
-    unsigned int i, range_index;
-    bool ret = false;
+    struct vkd3d_query_range *ranges;
+    size_t count = 0, total = 0, j;
+    unsigned int i, last = 0;
+    uint64_t accessed = 0;
+    bool hazard;
 
-    memset(&ranges, 0, sizeof(ranges));
-
-    for (i = 0; i < command_list_count; i++)
-    {
-        struct d3d12_command_list *list = d3d12_command_list_from_iface(command_lists[i]);
-        if (list->query_ranges.count)
-            active_command_buffers++;
-        if (list->cmd.vk_query_reset_commands)
-            has_gpu_reset = true;
-        ranges.count += list->query_ranges.count;
-    }
-
-    /* There cannot be a hazard unless multiple command buffers touch query heaps
-     * and at least one of them has a GPU query reset command buffer to hoist. */
-    if (active_command_buffers <= 1 || !has_gpu_reset)
+    if (command_list_count < 2)
         return false;
 
-    vkd3d_array_reserve((void **)&ranges.ranges, &ranges.size, ranges.count, sizeof(*ranges.ranges));
-    ranges.count = 0;
-
-    /* Hoisting a command list's vk_query_reset_commands moves its GPU resets ahead of
-     * all earlier command lists in this submission. A hazard exists iff a GPU-reset range
-     * overlaps any query range previously read or reset/written by an earlier command list.
-     * Read-only ranges (e.g. ResolveQueryData) after earlier resets do not conflict with
-     * hoisting those earlier resets, but still guard against later resets. */
     for (i = 0; i < command_list_count; i++)
     {
-        struct d3d12_command_list *list = d3d12_command_list_from_iface(command_lists[i]);
+        const struct d3d12_command_list *list = d3d12_command_list_from_iface(command_lists[i]);
+        uint64_t mask = 0;
 
+        if (!list)
+            return true;
         if (!list->query_ranges.count)
             continue;
+        if (list->query_ranges.count > SIZE_MAX / (2 * sizeof(*ranges)) - count)
+            return true;
 
-        if (ranges.count && list->cmd.vk_query_reset_commands)
+        /* Disprove overlap cheaply for small submissions. Fold query indices
+         * modulo 64 across all pools. Collisions only force the exact merge.
+         * Stop building masks once there are more ranges than bits. */
+        if (!last && count + list->query_ranges.count <= 64)
         {
-            for (range_index = 0; range_index < list->query_ranges.count; range_index++)
+            for (j = 0; j < list->query_ranges.count; j++)
             {
-                const struct vkd3d_query_range *range = &list->query_ranges.ranges[range_index];
-                size_t pos;
+                const struct vkd3d_query_range *range = &list->query_ranges.ranges[j];
+                unsigned int shift = range->index & 63;
+                uint64_t bits = range->count >= 64 ? UINT64_MAX : (1ull << range->count) - 1;
 
-                if (!(range->flags & VKD3D_QUERY_RANGE_GPU_RESET))
-                    continue;
-
-                if (vkd3d_find_query(ranges.ranges, ranges.count, range->vk_pool, range->index, &pos))
-                {
-                    ret = true;
-                    goto out;
-                }
-
-                if (pos < ranges.count &&
-                        ranges.ranges[pos].vk_pool == range->vk_pool &&
-                        range->index + range->count > ranges.ranges[pos].index)
-                {
-                    ret = true;
-                    goto out;
-                }
+                mask |= (bits << shift) | (bits >> ((64 - shift) & 63));
             }
         }
+        else
+            mask = UINT64_MAX;
 
-        for (range_index = 0; range_index < list->query_ranges.count; range_index++)
+        if ((accessed & mask) && list->cmd.vk_query_reset_commands)
         {
-            const struct vkd3d_query_range *range = &list->query_ranges.ranges[range_index];
-            vkd3d_union_query_range(&ranges, range->vk_pool, range->index, range->count);
+            last = i;
+            total = count + list->query_ranges.count;
         }
+        accessed |= mask;
+        count += list->query_ranges.count;
     }
 
-out:
-    vkd3d_free(ranges.ranges);
-    return ret;
+    /* Only a reset following another list's query access can conflict.
+     * If scratch allocation fails, leave the resets in submission order. */
+    if (!last)
+        return false;
+    if (!(ranges = vkd3d_malloc(2 * total * sizeof(*ranges))))
+        return true;
+
+    hazard = vkd3d_merge_query_ranges(command_lists, last + 1, ranges, ranges + total, &count);
+    vkd3d_free(ranges);
+    return hazard;
 }
 
 /* Returns the low-latency frame id to attribute submissions on this queue to. */
