@@ -422,6 +422,24 @@ static void d3d12_command_list_mark_uav_active_stages(struct d3d12_command_list 
     list->cmd.uav_active_rtas_build_stages |= stages;
 }
 
+static VkAccessFlags2 vk_shader_view_dst_access(VkPipelineStageFlags2 stages, VkAccessFlags2 access)
+{
+    const VkPipelineStageFlags2 shader_stages = VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+    /* Ordinary SRV/UAV reads are sampled images, texel buffers, storage images
+     * or storage buffers (including root VAs). CBV accesses name UNIFORM_READ
+     * separately. Let drivers distinguish these reads from vertex constant
+     * fetches. Keep the generic scope for build inputs, shader tables and
+     * mixed accesses, and leave compute-only dependencies alone. */
+    if ((stages & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT) && !(stages & ~shader_stages) &&
+            (access & ~VK_ACCESS_2_SHADER_WRITE_BIT) == VK_ACCESS_2_SHADER_READ_BIT)
+        return (access & VK_ACCESS_2_SHADER_WRITE_BIT) |
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+
+    return access;
+}
+
 static void d3d12_command_list_flush_pending_uav_dst_barrier(struct d3d12_command_list *list,
         VkPipelineStageFlags2 needed_dst_stages)
 {
@@ -478,7 +496,7 @@ static void d3d12_command_list_flush_pending_uav_dst_barrier(struct d3d12_comman
         barrier->srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         barrier->srcAccessMask = list->cmd.pending_uav_src_access;
         barrier->dstStageMask = flush_shader_stages;
-        barrier->dstAccessMask = list->cmd.pending_uav_dst_access;
+        barrier->dstAccessMask = vk_shader_view_dst_access(flush_shader_stages, list->cmd.pending_uav_dst_access);
 
         list->cmd.pending_uav_dst_stages &= ~flush_shader_stages;
         if (!list->cmd.pending_uav_dst_stages)
@@ -13993,7 +14011,8 @@ static void d3d12_command_list_end_transfer_batch(struct d3d12_command_list *lis
         vk_memory_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
         vk_memory_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         vk_memory_barrier.dstStageMask = list->transfer_batch.read_after_write_hazard_stages;
-        vk_memory_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        vk_memory_barrier.dstAccessMask = vk_shader_view_dst_access(vk_memory_barrier.dstStageMask,
+                VK_ACCESS_2_SHADER_READ_BIT);
 
         list->transfer_batch.read_after_write_hazard_stages = 0;
 
@@ -15917,9 +15936,9 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkDependencyInfo dep_info;
+    unsigned int i;
 #ifdef VKD3D_ENABLE_DESCRIPTOR_QA
     bool clear_bloom = false;
-    unsigned int i;
 #endif
 
     memset(&dep_info, 0, sizeof(dep_info));
@@ -15960,6 +15979,19 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
     if (dep_info.imageMemoryBarrierCount || dep_info.bufferMemoryBarrierCount || dep_info.memoryBarrierCount)
     {
         d3d12_command_list_check_end_of_command_list_cleanup(list);
+
+        /* Do this after coalescing. A later barrier can add an AS build or
+         * ray tracing stage to an otherwise shader-only destination. */
+        for (i = 0; i < batch->memory_barrier_count; i++)
+        {
+            VkMemoryBarrier2 *barrier = &batch->vk_memory_barriers[i];
+            barrier->dstAccessMask = vk_shader_view_dst_access(barrier->dstStageMask, barrier->dstAccessMask);
+        }
+        for (i = 0; i < batch->buffer_barrier_count; i++)
+        {
+            VkBufferMemoryBarrier2 *barrier = &batch->vk_buffer_barriers[i];
+            barrier->dstAccessMask = vk_shader_view_dst_access(barrier->dstStageMask, barrier->dstAccessMask);
+        }
 
         VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
 

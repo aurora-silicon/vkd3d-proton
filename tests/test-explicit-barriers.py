@@ -44,6 +44,7 @@ class ExplicitBarriers(unittest.TestCase):
             extract(self.command_text, r"^VkPipelineStageFlags2 vk_queue_shader_stages\(.*?^\}"),
             extract(self.command_text, r"^VkPipelineStageFlags2 vk_command_list_queue_shader_stages\(.*?^\}"),
             extract(self.command_text, r"^static VkPipelineStageFlags2 vk_command_list_all_uav_stages\(.*?^\}"),
+            extract(self.command_text, r"^static VkAccessFlags2 vk_shader_view_dst_access\(.*?^\}"),
             extract(self.command_text, r"^static void d3d12_command_list_flush_pending_uav_dst_barrier\(.*?^\}"),
             extract(self.command_text, r"^static void d3d12_command_list_sync_tiler_renderpass_writes\(.*?^\}"),
             extract(self.command_text, r"^static void d3d12_command_list_decay_optimal_dsv_resource\([^;]*?\n\{.*?^\}"),
