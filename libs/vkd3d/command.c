@@ -29874,43 +29874,18 @@ static void d3d12_command_queue_gather_wait_semaphores_locked(struct d3d12_comma
             submit_info->waitSemaphoreInfoCount,
             submit_info->pWaitSemaphoreInfos);
 
-    if (wait_flags & (VKD3D_WAIT_SEMAPHORES_EXTERNAL | VKD3D_WAIT_SEMAPHORES_SPARSE_INIT))
+    if (wait_flags & VKD3D_WAIT_SEMAPHORES_EXTERNAL)
     {
         struct vkd3d_queue *vkd3d_queue = command_queue->vkd3d_queue;
 
+        /* Add global waits from the physical queue as well. This is safe as long
+         * as the caller submits pending waits inside the same locked scope. */
         pthread_mutex_lock(&vkd3d_queue->wait_mutex);
-        if (wait_flags & VKD3D_WAIT_SEMAPHORES_EXTERNAL)
-        {
-            /* Add global waits from the physical queue as well. This is safe as long
-             * as the caller submits pending waits inside the same locked scope. */
-            d3d12_command_queue_add_wait_semaphores(command_queue,
-                    vkd3d_queue->wait_count,
-                    vkd3d_queue->wait_semaphores);
+        d3d12_command_queue_add_wait_semaphores(command_queue,
+                vkd3d_queue->wait_count,
+                vkd3d_queue->wait_semaphores);
 
-            vkd3d_queue->wait_count = 0u;
-        }
-        else if (command_queue->device->sparse_init_timeline)
-        {
-            VkSemaphore sparse_init = command_queue->device->sparse_init_timeline;
-            uint32_t i, j;
-
-            for (i = 0, j = 0; i < vkd3d_queue->wait_count; i++)
-            {
-                if (vkd3d_queue->wait_semaphores[i].semaphore == sparse_init)
-                {
-                    d3d12_command_queue_add_wait_semaphores(command_queue, 1,
-                            &vkd3d_queue->wait_semaphores[i]);
-                }
-                else
-                {
-                    if (j < i)
-                        vkd3d_queue->wait_semaphores[j] = vkd3d_queue->wait_semaphores[i];
-                    j++;
-                }
-            }
-
-            vkd3d_queue->wait_count = j;
-        }
+        vkd3d_queue->wait_count = 0u;
         pthread_mutex_unlock(&vkd3d_queue->wait_mutex);
     }
 
@@ -29981,6 +29956,24 @@ static void d3d12_command_queue_flush_waiters(struct d3d12_command_queue *comman
     vkd3d_queue_release(command_queue->vkd3d_queue);
 
     d3d12_command_queue_finalize_waits(command_queue, vr);
+}
+
+static bool d3d12_command_queue_signal_needs_flush_waiters(
+        const struct d3d12_command_queue *command_queue, d3d12_fence_iface *fence)
+{
+    size_t i;
+
+    if (is_shared_ID3D12Fence1(fence) || command_queue->wait_fence_count)
+        return true;
+
+    for (i = 0; i < command_queue->wait_semaphore_count; i++)
+    {
+        if (command_queue->wait_semaphores[i].semaphore != command_queue->vkd3d_queue->submission_timeline ||
+                command_queue->wait_semaphores[i].value > command_queue->last_submission_timeline_value)
+            return true;
+    }
+
+    return false;
 }
 
 static void d3d12_command_queue_wait_idle(struct d3d12_command_queue *command_queue)
@@ -31181,6 +31174,8 @@ static void d3d12_command_queue_bind_sparse(struct d3d12_command_queue *command_
     }
 
     d3d12_command_queue_register_sparse_hazard(command_queue, dst_resource, bind_infos, count);
+    command_queue->sparse.init_timeline_value = max(command_queue->sparse.init_timeline_value,
+            dst_resource->sparse.init_timeline_value);
 
     count = vkd3d_compact_sparse_bind_ranges(src_resource, bind_ranges, bind_infos, count, mode);
 
@@ -31363,12 +31358,17 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
     struct vkd3d_queue_timeline_trace_cookie cookie;
     const struct vkd3d_vk_device_procs *vk_procs;
     VkTimelineSemaphoreSubmitInfo timeline_info;
+    VkSemaphoreSubmitInfo wait_info, signal_info;
     struct vkd3d_queue *queue, *queue_sparse;
     struct vkd3d_fence_wait_info fence_info;
     VkQueue vk_queue, vk_queue_sparse;
-    VkSemaphoreSubmitInfo signal_info;
     VkBindSparseInfo bind_sparse_info;
-    uint64_t wait_semaphore_value;
+    VkSemaphore stack_wait_sems[16];
+    uint64_t stack_wait_vals[16];
+    VkSemaphore *wait_sems = stack_wait_sems;
+    uint64_t *wait_vals = stack_wait_vals;
+    uint64_t signal_semaphore_value;
+    uint32_t wait_count;
     VkResult vr;
     uint32_t i;
 
@@ -31413,24 +31413,69 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
         vk_queue_sparse = vk_queue;
     }
 
-    /* Use the queue's submission timeline to serialize sparse binding with
-     * regular command execution. Pending waiters are flushed beforehand. */
-    wait_semaphore_value = queue->submission_timeline_count++;
+    /* Wait directly on prior work on this Vulkan queue, queued D3D12 fence
+     * waits, and per-resource sparse metadata initialization in
+     * VkBindSparseInfo instead of submitting a separate wait-only
+     * vkQueueSubmit2 on vk_queue first. */
+    if (queue->submission_timeline_count)
+    {
+        memset(&wait_info, 0, sizeof(wait_info));
+        wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        wait_info.semaphore = queue->submission_timeline;
+        wait_info.value = queue->submission_timeline_count;
+        wait_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        d3d12_command_queue_add_wait_semaphores(command_queue, 1, &wait_info);
+    }
+
+    if (command_queue->device->sparse_init_timeline && command_queue->sparse.init_timeline_value)
+    {
+        memset(&wait_info, 0, sizeof(wait_info));
+        wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        wait_info.semaphore = command_queue->device->sparse_init_timeline;
+        wait_info.value = command_queue->sparse.init_timeline_value;
+        wait_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        d3d12_command_queue_add_wait_semaphores(command_queue, 1, &wait_info);
+    }
+
+    d3d12_command_queue_eliminate_completed_waits(command_queue);
+
+    wait_count = (uint32_t)command_queue->wait_semaphore_count;
+    if (wait_count > ARRAY_SIZE(stack_wait_sems))
+    {
+        wait_sems = vkd3d_malloc(wait_count * sizeof(*wait_sems));
+        wait_vals = vkd3d_malloc(wait_count * sizeof(*wait_vals));
+        if (!wait_sems || !wait_vals)
+        {
+            ERR("Failed to allocate sparse wait arrays for %u semaphores.\n", wait_count);
+            if (queue != queue_sparse)
+                vkd3d_queue_release(queue_sparse);
+            vkd3d_queue_release(queue);
+            d3d12_command_queue_finalize_waits(command_queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+            goto cleanup;
+        }
+    }
+
+    for (i = 0; i < wait_count; i++)
+    {
+        wait_sems[i] = command_queue->wait_semaphores[i].semaphore;
+        wait_vals[i] = command_queue->wait_semaphores[i].value;
+    }
+
+    signal_semaphore_value = ++queue->submission_timeline_count;
 
     memset(&timeline_info, 0, sizeof(timeline_info));
     timeline_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-
-    timeline_info.waitSemaphoreValueCount = 1;
-    timeline_info.pWaitSemaphoreValues = &wait_semaphore_value;
+    timeline_info.waitSemaphoreValueCount = wait_count;
+    timeline_info.pWaitSemaphoreValues = wait_count ? wait_vals : NULL;
     timeline_info.signalSemaphoreValueCount = 1;
-    timeline_info.pSignalSemaphoreValues = &queue->submission_timeline_count;
+    timeline_info.pSignalSemaphoreValues = &signal_semaphore_value;
 
     memset(&bind_sparse_info, 0, sizeof(bind_sparse_info));
     bind_sparse_info.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
     bind_sparse_info.pNext = &timeline_info;
-    bind_sparse_info.pWaitSemaphores = &queue->submission_timeline;
+    bind_sparse_info.pWaitSemaphores = wait_count ? wait_sems : NULL;
     bind_sparse_info.pSignalSemaphores = &queue->submission_timeline;
-    bind_sparse_info.waitSemaphoreCount = 1;
+    bind_sparse_info.waitSemaphoreCount = wait_count;
     bind_sparse_info.signalSemaphoreCount = 1;
     bind_sparse_info.bufferBindCount = command_queue->sparse.buffer_binds_count;
     bind_sparse_info.imageOpaqueBindCount = command_queue->sparse.image_opaque_binds_count;
@@ -31445,21 +31490,26 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
     if (queue != queue_sparse)
         vkd3d_queue_release(queue_sparse);
 
-    /* Ensure that subsequent submissions and signals can observe the effect
-     * of the sparse bind operation, but do not submit a wait immediately. */
+    command_queue->last_submission_timeline_value = signal_semaphore_value;
+
+    vkd3d_queue_release(queue);
+
+    d3d12_command_queue_finalize_waits(command_queue, vr);
+
+    /* Ensure that subsequent submissions and shared signals on vk_queue
+     * observe the effect of the sparse bind operation, without emitting
+     * a wait-only submit immediately. */
     memset(&signal_info, 0, sizeof(signal_info));
     signal_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     signal_info.semaphore = queue->submission_timeline;
-    signal_info.value = queue->submission_timeline_count;
+    signal_info.value = signal_semaphore_value;
     signal_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
     d3d12_command_queue_add_wait_semaphores(command_queue, 1, &signal_info);
 
-    command_queue->last_submission_timeline_value = queue->submission_timeline_count;
-
     memset(&fence_info, 0, sizeof(fence_info));
     fence_info.vk_semaphore = queue->submission_timeline;
-    fence_info.vk_semaphore_value = queue->submission_timeline_count;
+    fence_info.vk_semaphore_value = signal_semaphore_value;
 
     resource_info = vkd3d_waiting_fence_set_callback(&fence_info,
             &vkd3d_waiting_fence_release_sparse_resources, sizeof(*resource_info));
@@ -31472,7 +31522,6 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
         d3d12_resource_incref(resource_info->resources[i]);
     }
 
-    vkd3d_queue_release(queue);
     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(command_queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
 
     vkd3d_queue_timeline_trace_complete_execute(&command_queue->device->queue_timeline_trace, &command_queue->fence_worker, cookie);
@@ -31483,6 +31532,11 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
         ERR("Failed to enqueue timeline semaphore.\n");
 
 cleanup:
+    if (wait_sems != stack_wait_sems)
+        vkd3d_free(wait_sems);
+    if (wait_vals != stack_wait_vals)
+        vkd3d_free(wait_vals);
+
     for (i = 0; i < command_queue->sparse.buffer_binds_count; i++)
         vkd3d_free((void *)command_queue->sparse.buffer_binds[i].pBinds);
     for (i = 0; i < command_queue->sparse.image_binds_count; i++)
@@ -31500,6 +31554,7 @@ cleanup:
     command_queue->sparse.image_opaque_binds_count = 0;
     command_queue->sparse.tracked_count = 0;
     command_queue->sparse.total_tiles = 0;
+    command_queue->sparse.init_timeline_value = 0;
 }
 
 void d3d12_command_queue_submit_stop(struct d3d12_command_queue *queue)
@@ -31652,7 +31707,8 @@ static void *d3d12_command_queue_submission_worker_main(void *userdata)
 
         case VKD3D_SUBMISSION_SIGNAL:
             cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "SIGNAL");
-            d3d12_command_queue_flush_waiters(queue, 0u);
+            if (d3d12_command_queue_signal_needs_flush_waiters(queue, submission.signal.fence))
+                d3d12_command_queue_flush_waiters(queue, 0u);
 
             VKD3D_REGION_BEGIN(queue_signal);
             d3d12_command_queue_signal_inline(queue, submission.signal.fence, submission.signal.value);
@@ -31712,7 +31768,6 @@ static void *d3d12_command_queue_submission_worker_main(void *userdata)
             char tag[64];
             snprintf(tag, sizeof(tag), "SPARSE %p", submission.bind_sparse.dst_resource);
             cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, tag);
-            d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_SPARSE_INIT);
 
             d3d12_command_queue_bind_sparse(queue, submission.bind_sparse.mode,
                     submission.bind_sparse.dst_resource, submission.bind_sparse.src_resource,

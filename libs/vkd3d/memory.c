@@ -1878,11 +1878,20 @@ static void vkd3d_memory_chunk_remove_range(struct vkd3d_memory_chunk *chunk, si
             sizeof(*chunk->free_ranges) * (chunk->free_ranges_count - index));
 }
 
-static HRESULT vkd3d_memory_chunk_allocate_range(struct vkd3d_memory_chunk *chunk, const VkMemoryRequirements *memory_requirements,
-        struct vkd3d_memory_allocation *allocation)
+enum vkd3d_memory_chunk_alloc_mode
+{
+    VKD3D_MEMORY_CHUNK_ALLOC_ANY,
+    VKD3D_MEMORY_CHUNK_ALLOC_VIRGIN_ONLY,
+};
+
+static HRESULT vkd3d_memory_chunk_allocate_range(struct vkd3d_memory_chunk *chunk,
+        const VkMemoryRequirements *memory_requirements, enum vkd3d_memory_chunk_alloc_mode mode,
+        struct vkd3d_memory_allocation *allocation, bool *is_zeroed)
 {
     struct vkd3d_memory_free_range *pick_range;
     VkDeviceSize l_length, r_length;
+    VkDeviceSize pick_offset = 0;
+    VkDeviceSize aligned_offset;
     size_t i, pick_index;
 
     if (!chunk->free_ranges_count)
@@ -1891,27 +1900,58 @@ static HRESULT vkd3d_memory_chunk_allocate_range(struct vkd3d_memory_chunk *chun
     pick_index = chunk->free_ranges_count;
     pick_range = NULL;
 
-    for (i = 0; i < chunk->free_ranges_count; i++)
+    if (mode == VKD3D_MEMORY_CHUNK_ALLOC_VIRGIN_ONLY)
     {
-        struct vkd3d_memory_free_range *range = &chunk->free_ranges[i];
+        struct vkd3d_memory_free_range *tail;
+        VkDeviceSize range_end, virgin_base;
 
-        if (range->offset + range->length < align(range->offset, memory_requirements->alignment) + memory_requirements->size)
-            continue;
+        if (chunk->dirty_high_water >= chunk->allocation.resource.size)
+            return E_OUTOFMEMORY;
 
-        /* Exact fit leaving no gaps */
-        if (range->length == memory_requirements->size)
+        /* Everything at or above dirty_high_water has never been allocated,
+         * so it always forms a contiguous tail of the last free range. */
+        tail = &chunk->free_ranges[chunk->free_ranges_count - 1];
+        range_end = tail->offset + tail->length;
+        if (range_end <= chunk->dirty_high_water)
+            return E_OUTOFMEMORY;
+
+        virgin_base = max(tail->offset, chunk->dirty_high_water);
+        aligned_offset = align64(virgin_base, memory_requirements->alignment);
+        if (aligned_offset > range_end || range_end - aligned_offset < memory_requirements->size)
+            return E_OUTOFMEMORY;
+
+        pick_index = chunk->free_ranges_count - 1;
+        pick_range = tail;
+        pick_offset = aligned_offset;
+    }
+    else
+    {
+        for (i = 0; i < chunk->free_ranges_count; i++)
         {
-            pick_index = i;
-            pick_range = range;
-            break;
-        }
+            struct vkd3d_memory_free_range *range = &chunk->free_ranges[i];
+            VkDeviceSize range_end = range->offset + range->length;
 
-        /* Alignment is almost always going to be 64 KiB, so
-         * don't worry too much about misalignment gaps here */
-        if (!pick_range || range->length > pick_range->length)
-        {
-            pick_index = i;
-            pick_range = range;
+            aligned_offset = align64(range->offset, memory_requirements->alignment);
+            if (aligned_offset > range_end || range_end - aligned_offset < memory_requirements->size)
+                continue;
+
+            /* Exact fit leaving no gaps */
+            if (range->length == memory_requirements->size)
+            {
+                pick_index = i;
+                pick_range = range;
+                pick_offset = aligned_offset;
+                break;
+            }
+
+            /* Alignment is almost always going to be 64 KiB, so
+             * don't worry too much about misalignment gaps here */
+            if (!pick_range || range->length > pick_range->length)
+            {
+                pick_index = i;
+                pick_range = range;
+                pick_offset = aligned_offset;
+            }
         }
     }
 
@@ -1920,9 +1960,14 @@ static HRESULT vkd3d_memory_chunk_allocate_range(struct vkd3d_memory_chunk *chun
 
     /* Adjust offsets and addresses of the base allocation */
     vkd3d_memory_allocation_slice(allocation, &chunk->allocation,
-            align(pick_range->offset, memory_requirements->alignment),
-            memory_requirements->size);
+            pick_offset, memory_requirements->size);
     allocation->chunk = chunk;
+
+    if (is_zeroed)
+        *is_zeroed = allocation->offset >= chunk->dirty_high_water;
+
+    chunk->dirty_high_water = max(chunk->dirty_high_water,
+            allocation->offset + allocation->resource.size);
 
     /* Remove allocated range from the free list */
     l_length = allocation->offset - pick_range->offset;
@@ -2027,12 +2072,13 @@ static bool vkd3d_memory_chunk_is_free(struct vkd3d_memory_chunk *chunk)
 }
 
 static HRESULT vkd3d_memory_chunk_create(struct d3d12_device *device, struct vkd3d_memory_allocator *allocator,
-        const struct vkd3d_allocate_memory_info *info, struct vkd3d_memory_chunk **chunk)
+        const struct vkd3d_allocate_memory_info *info, bool zero_initialized, struct vkd3d_memory_chunk **chunk)
 {
     struct vkd3d_memory_chunk *object;
     HRESULT hr;
 
-    TRACE("device %p, allocator %p, info %p, chunk %p.\n", device, allocator, info, chunk);
+    TRACE("device %p, allocator %p, info %p, zero_initialized %u, chunk %p.\n",
+            device, allocator, info, zero_initialized, chunk);
 
     if (!(object = vkd3d_malloc(sizeof(*object))))
         return E_OUTOFMEMORY;
@@ -2054,6 +2100,7 @@ static HRESULT vkd3d_memory_chunk_create(struct d3d12_device *device, struct vkd
                 VK_OBJECT_TYPE_DEVICE_MEMORY, name_buffer);
     }
 
+    object->dirty_high_water = zero_initialized ? 0 : object->allocation.resource.size;
     vkd3d_memory_chunk_insert_range(object, 0, 0, object->allocation.resource.size);
     *chunk = object;
 
@@ -2124,6 +2171,7 @@ static HRESULT vkd3d_memory_allocator_try_add_chunk(struct vkd3d_memory_allocato
         VkMemoryPropertyFlags optional_properties,
         VkBufferUsageFlags2KHR explicit_global_buffer_usage,
         bool synthetic_gpu_address,
+        bool zero_initialize_chunk,
         VkDeviceSize minimum_size,
         struct vkd3d_memory_chunk **chunk)
 {
@@ -2135,8 +2183,12 @@ static HRESULT vkd3d_memory_allocator_try_add_chunk(struct vkd3d_memory_allocato
     alloc_info.memory_requirements.alignment = 0;
     alloc_info.memory_requirements.memoryTypeBits = type_mask;
     alloc_info.heap_properties = *heap_properties;
-    /* sub-allocations are always explicitly cleared if needed on the outside. */
-    alloc_info.heap_flags = heap_flags | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+    /* When zero_initialize_chunk is set, let vkAllocateMemory zero-initialize the
+     * chunk once so virgin suballocations skip GPU vkCmdFillBuffer clears and
+     * cross-queue memory_transfers broadcasts. */
+    alloc_info.heap_flags = zero_initialize_chunk
+            ? (heap_flags & ~D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
+            : (heap_flags | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
     alloc_info.flags = VKD3D_ALLOCATION_FLAG_NO_FALLBACK;
     alloc_info.optional_memory_properties = optional_properties;
     alloc_info.vk_memory_priority = vkd3d_convert_to_vk_prio(D3D12_RESIDENCY_PRIORITY_NORMAL);
@@ -2169,11 +2221,29 @@ static HRESULT vkd3d_memory_allocator_try_add_chunk(struct vkd3d_memory_allocato
         return E_OUTOFMEMORY;
     }
 
-    if (FAILED(hr = vkd3d_memory_chunk_create(device, allocator, &alloc_info, &object)))
+    if (FAILED(hr = vkd3d_memory_chunk_create(device, allocator, &alloc_info, zero_initialize_chunk, &object)))
         return hr;
 
     allocator->chunks[allocator->chunks_count++] = *chunk = object;
     return S_OK;
+}
+
+static bool vkd3d_memory_chunk_matches_request(const struct vkd3d_memory_chunk *chunk,
+        D3D12_HEAP_TYPE normalized_heap_type, uint32_t type_mask,
+        VkBufferUsageFlags2KHR explicit_global_buffer_usage,
+        bool synthetic_gpu_address)
+{
+    /* Match heap type so that we know we get the appropriate memory property flags.
+     * These types are normalized, so that different CUSTOM heaps will be considered to be different heap types.
+     * Beyond that, there's just a distinction which explicit global buffer usage we have.
+     * In practice, we're toggling between BUFFER heaps, TRANSFER_DST-only READBACK heaps, and non-BUFFER heaps here. */
+    if (chunk->allocation.heap_type != normalized_heap_type ||
+            chunk->allocation.explicit_global_buffer_usage != explicit_global_buffer_usage ||
+            !!(chunk->allocation.flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS) != synthetic_gpu_address)
+        return false;
+
+    /* Filter out unsupported memory types */
+    return !!(type_mask & (1u << chunk->allocation.device_allocation.vk_memory_type));
 }
 
 static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory_allocator *allocator,
@@ -2182,7 +2252,9 @@ static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         VkBufferUsageFlags2KHR explicit_global_buffer_usage,
         bool synthetic_gpu_address,
-        struct vkd3d_memory_allocation *allocation)
+        bool prefer_zeroed_chunk,
+        struct vkd3d_memory_allocation *allocation,
+        bool *is_zeroed)
 {
     const D3D12_HEAP_FLAGS heap_flag_mask = ~(D3D12_HEAP_FLAG_CREATE_NOT_ZEROED |
             D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT |
@@ -2198,24 +2270,32 @@ static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory
     type_mask &= memory_requirements->memoryTypeBits;
     normalized_heap_type = vkd3d_normalize_heap_type(heap_properties);
 
+    if (prefer_zeroed_chunk)
+    {
+        for (i = 0; i < allocator->chunks_count; i++)
+        {
+            chunk = allocator->chunks[i];
+
+            if (!vkd3d_memory_chunk_matches_request(chunk, normalized_heap_type, type_mask,
+                    explicit_global_buffer_usage, synthetic_gpu_address))
+                continue;
+
+            if (SUCCEEDED(hr = vkd3d_memory_chunk_allocate_range(chunk, memory_requirements,
+                    VKD3D_MEMORY_CHUNK_ALLOC_VIRGIN_ONLY, allocation, is_zeroed)))
+                return hr;
+        }
+    }
+
     for (i = 0; i < allocator->chunks_count; i++)
     {
         chunk = allocator->chunks[i];
 
-        /* Match heap type so that we know we get the appropriate memory property flags.
-         * These types are normalized, so that different CUSTOM heaps will be considered to be different heap types.
-         * Beyond that, there's just a distinction which explicit global buffer usage we have.
-         * In practice, we're toggling between BUFFER heaps, TRANSFER_DST-only READBACK heaps, and non-BUFFER heaps here. */
-        if (chunk->allocation.heap_type != normalized_heap_type ||
-                chunk->allocation.explicit_global_buffer_usage != explicit_global_buffer_usage ||
-                !!(chunk->allocation.flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS) != synthetic_gpu_address)
+        if (!vkd3d_memory_chunk_matches_request(chunk, normalized_heap_type, type_mask,
+                explicit_global_buffer_usage, synthetic_gpu_address))
             continue;
 
-        /* Filter out unsupported memory types */
-        if (!(type_mask & (1u << chunk->allocation.device_allocation.vk_memory_type)))
-            continue;
-
-        if (SUCCEEDED(hr = vkd3d_memory_chunk_allocate_range(chunk, memory_requirements, allocation)))
+        if (SUCCEEDED(hr = vkd3d_memory_chunk_allocate_range(chunk, memory_requirements,
+                VKD3D_MEMORY_CHUNK_ALLOC_ANY, allocation, is_zeroed)))
             return hr;
     }
 
@@ -2223,10 +2303,12 @@ static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory
      * before the caller falls back to potentially slower memory */
     if (FAILED(hr = vkd3d_memory_allocator_try_add_chunk(allocator, device, heap_properties,
             heap_flags, type_mask, optional_properties,
-            explicit_global_buffer_usage, synthetic_gpu_address, memory_requirements->size, &chunk)))
+            explicit_global_buffer_usage, synthetic_gpu_address, prefer_zeroed_chunk,
+            memory_requirements->size, &chunk)))
         return hr;
 
-    return vkd3d_memory_chunk_allocate_range(chunk, memory_requirements, allocation);
+    return vkd3d_memory_chunk_allocate_range(chunk, memory_requirements,
+            VKD3D_MEMORY_CHUNK_ALLOC_ANY, allocation, is_zeroed);
 }
 
 void vkd3d_free_memory(struct d3d12_device *device, struct vkd3d_memory_allocator *allocator,
@@ -2252,7 +2334,8 @@ void vkd3d_free_memory(struct d3d12_device *device, struct vkd3d_memory_allocato
 }
 
 static HRESULT vkd3d_suballocate_memory(struct d3d12_device *device, struct vkd3d_memory_allocator *allocator,
-        const struct vkd3d_allocate_memory_info *info, struct vkd3d_memory_allocation *allocation)
+        const struct vkd3d_allocate_memory_info *info, bool prefer_zeroed_chunk,
+        struct vkd3d_memory_allocation *allocation, bool *is_zeroed)
 {
     const VkMemoryPropertyFlags optional_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     VkMemoryRequirements memory_requirements = info->memory_requirements;
@@ -2295,7 +2378,8 @@ static HRESULT vkd3d_suballocate_memory(struct d3d12_device *device, struct vkd3
         hr = vkd3d_memory_allocator_try_suballocate_memory(allocator, device,
                 &memory_requirements, preferred_mask, 0, &info->heap_properties,
                 info->heap_flags, info->explicit_global_buffer_usage,
-                !!(info->flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS), allocation);
+                !!(info->flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS),
+                prefer_zeroed_chunk, allocation, is_zeroed);
     }
     else
     {
@@ -2309,7 +2393,8 @@ static HRESULT vkd3d_suballocate_memory(struct d3d12_device *device, struct vkd3
                 &memory_requirements, required_mask & ~optional_mask,
                 optional_flags,
                 &info->heap_properties, info->heap_flags, info->explicit_global_buffer_usage,
-                !!(info->flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS), allocation);
+                !!(info->flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS),
+                prefer_zeroed_chunk, allocation, is_zeroed);
     }
 
     pthread_mutex_unlock(&allocator->mutex);
@@ -2454,7 +2539,18 @@ HRESULT vkd3d_allocate_memory(struct d3d12_device *device, struct vkd3d_memory_a
     }
 
     if (suballocate)
-        hr = vkd3d_suballocate_memory(device, allocator, info, allocation);
+    {
+        bool suballoc_is_zeroed = false;
+        bool prefer_zeroed_chunk = needs_command_clear &&
+                vkd3d_normalize_heap_type(&info->heap_properties) == D3D12_HEAP_TYPE_DEFAULT &&
+                !VKD3D_CONFIG_FLAG_IS_SET(DAMAGE_NOT_ZEROED_ALLOCATIONS) &&
+                vkd3d_driver_can_zero_clear_alloc(device, true);
+
+        hr = vkd3d_suballocate_memory(device, allocator, info, prefer_zeroed_chunk,
+                allocation, &suballoc_is_zeroed);
+        if (SUCCEEDED(hr) && suballoc_is_zeroed)
+            needs_command_clear = false;
+    }
     else
         hr = vkd3d_memory_allocation_init(allocation, device, allocator, info);
 
