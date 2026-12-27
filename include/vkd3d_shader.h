@@ -91,6 +91,7 @@ typedef uint64_t vkd3d_shader_hash_t;
 #define VKD3D_SHADER_META_FLAG_USES_RAY_QUERY (1ull << 32)
 #define VKD3D_SHADER_META_FLAG_NO_UAV_WRITES (1ull << 33)
 #define VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS (1ull << 34)
+#define VKD3D_SHADER_META_FLAG_NO_SRV_ACCESS (1ull << 35)
 
 typedef uint64_t vkd3d_shader_meta_flags_t;
 
