@@ -127,6 +127,35 @@ class ExplicitBarriers(unittest.TestCase):
         ])
         self.run_fixture("initial_transitions", code)
 
+    def test_barrier_wall(self):
+        header = (COMMAND_C.parent / "vkd3d_private.h").read_text()
+        shader_main = (REPO / "libs" / "vkd3d-shader" / "vkd3d_shader_main.c").read_text()
+        state_c = (REPO / "libs" / "vkd3d" / "state.c").read_text()
+        code = "".join([
+            extract(shader_main, r"^static bool vkd3d_shader_spirv_is_safe_local_storage_class\(.*?^\}"),
+            extract(shader_main, r"^static bool vkd3d_shader_spirv_has_no_uav_writes\(.*?^\}"),
+            extract(shader_main, r"^void vkd3d_shader_extract_feature_meta\(.*?^\}"),
+            extract(header, r"^static inline bool d3d12_command_list_clear_uav_pending\(.*?^\}"),
+            extract(state_c, r"^static VkPipelineStageFlags2 d3d12_pipeline_state_graphics_compute_uav_access_stages\(.*?^\}"),
+            extract(self.command_text, r"^static VkPipelineStageFlags2 vk_command_list_all_uav_stages\(.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_mark_uav_active_all\(.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_mark_uav_active_stages\(.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_mark_graphics_draw_active_stages\(.*?^\}"),
+            extract(self.command_text, r"^static VkPipelineStageFlags2 d3d12_pipeline_state_graphics_uav_access_stages\(.*?^\}"),
+            extract(self.command_text, r"^static VkAccessFlags2 vk_shader_view_dst_access\(.*?^\}"),
+            extract(self.command_text, r"^static VkAccessFlags2 vk_access_flags_strip_reads\([^;]*?\n\{.*?^\}"),
+            extract(self.command_text, r"^void d3d12_command_list_consume_clear_uav_global_barrier\([^;]*?\n\{.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_check_render_pass_barrier\([^;]*?\n\{.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_begin_transfer\([^;]*?\n\{.*?^\}"),
+            extract(self.command_text, r"^static VkPipelineStageFlags2 d3d12_command_list_transfer_flush_stages\(.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_resolve_transfer_hazards\(.*?^\}"),
+            extract(self.command_text, r"^static bool d3d12_command_list_narrow_compute_burst_barrier\(.*?^\}"),
+            extract(self.command_text, r"^void d3d12_command_list_register_clear_uav_pending\(.*?^\}"),
+            extract(self.command_text, r"^bool d3d12_command_list_consume_clear_uav_barrier_batch_ex\(.*?^\}"),
+            extract(self.command_text, r"^void d3d12_command_list_consume_clear_uav_barrier_batch\([^;]*?\n\{.*?^\}"),
+        ])
+        self.run_fixture("barrier_wall", code)
+
     def run_fixture(self, name, code):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)

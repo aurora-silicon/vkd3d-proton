@@ -538,7 +538,7 @@ struct vkd3d_view
 
 struct d3d12_command_list_clear_uav_tracking
 {
-    unsigned int num_pending_image_clears;
+    unsigned int num_pending_clears;
     bool has_clear_command;
     bool has_shader_command;
     bool has_global_barrier;
@@ -590,6 +590,7 @@ struct d3d12_command_list_barrier_batch
     VkBufferMemoryBarrier2 vk_buffer_barriers[MAX_BATCHED_BUFFER_BARRIERS];
     VkMemoryBarrier2 vk_memory_barriers[MAX_BATCHED_MEMORY_BARRIERS];
     VkPipelineStageFlags2 cleared_uav_stages;
+    VkPipelineStageFlags2 cleared_shader_stages;
     uint32_t image_barrier_count;
     uint32_t buffer_barrier_count;
     uint32_t memory_barrier_count;
@@ -1756,7 +1757,7 @@ static void test_aliasing_and_clear_uav_barriers(void)
 
     /* Texture aliasing keeps dstAccessMask == 0 and preserves unrelated pending ClearUAV / deferred UAV. */
     cl.cmd.clear_uav.has_clear_command = true;
-    cl.cmd.clear_uav.num_pending_image_clears = 1;
+    cl.cmd.clear_uav.num_pending_clears = 1;
     cl.cmd.clear_uav.has_visible_clear_stage = true;
     cl.cmd.pending_uav_dst_stages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     cl.cmd.pending_uav_src_access = VK_ACCESS_2_SHADER_WRITE_BIT;
@@ -1772,7 +1773,7 @@ static void test_aliasing_and_clear_uav_barriers(void)
     assert(g_calls[0].mem[0].dstStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     assert(g_calls[0].mem[0].dstAccessMask == 0);
     assert(cl.cmd.clear_uav.has_clear_command);
-    assert(cl.cmd.clear_uav.num_pending_image_clears == 1);
+    assert(cl.cmd.clear_uav.num_pending_clears == 1);
     assert(!cl.cmd.clear_uav.has_visible_clear_stage);
     assert(cl.cmd.pending_uav_dst_stages == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
 
@@ -1794,7 +1795,7 @@ static void test_aliasing_and_clear_uav_barriers(void)
     assert(g_calls[0].mem[0].dstStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     assert(g_calls[0].mem[0].dstAccessMask == (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT));
     assert(!cl.cmd.clear_uav.has_clear_command && !cl.cmd.clear_uav.has_shader_command &&
-            !cl.cmd.clear_uav.has_global_barrier && !cl.cmd.clear_uav.num_pending_image_clears &&
+            !cl.cmd.clear_uav.has_global_barrier && !cl.cmd.clear_uav.num_pending_clears &&
             !cl.cmd.clear_uav.has_visible_clear_stage);
     assert(!cl.cmd.pending_uav_dst_stages && !cl.cmd.pending_uav_dst_rtas_access);
 

@@ -146,6 +146,7 @@ struct vkd3d_dxil_remap_userdata
     vkd3d_shader_quirks_t quirks;
     unsigned int num_root_descriptors;
     bool skip_heap_lowering;
+    bool has_uav_binding;
 };
 
 struct vkd3d_dxil_remap_info
@@ -516,10 +517,13 @@ static dxil_spv_bool dxil_uav_remap(void *userdata, const dxil_spv_uav_d3d_bindi
                                     dxil_spv_uav_vulkan_binding *vk_binding)
 {
     const struct vkd3d_shader_interface_info *shader_interface_info;
-    const struct vkd3d_dxil_remap_userdata *remap = userdata;
+    struct vkd3d_dxil_remap_userdata *remap_userdata = userdata;
+    const struct vkd3d_dxil_remap_userdata *remap = remap_userdata;
     unsigned int resource_flags, resource_flags_ssbo;
     struct vkd3d_dxil_remap_userdata tmp_remap;
     bool use_ssbo;
+
+    remap_userdata->has_uav_binding = true;
 
     shader_interface_info = remap->shader_interface_info;
     resource_flags_ssbo = dxil_resource_flags_from_kind(d3d_binding->d3d_binding.kind, true);
@@ -1694,6 +1698,7 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
     remap_userdata.num_root_descriptors = num_root_descriptors;
     remap_userdata.quirks = quirks;
     remap_userdata.skip_heap_lowering = false;
+    remap_userdata.has_uav_binding = false;
 
     dxil_spv_converter_set_root_constant_word_count(converter, root_constant_words);
     dxil_spv_converter_set_root_descriptor_count(converter, num_root_descriptors);
@@ -1842,6 +1847,14 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
     spirv->meta.cs_wave_size_preferred = wave_size_preferred;
 
     vkd3d_shader_extract_feature_meta(spirv);
+    if (!remap_userdata.has_uav_binding &&
+            !(spirv->meta.flags & (VKD3D_SHADER_META_FLAG_REPLACED |
+                    VKD3D_SHADER_META_FLAG_USES_RASTERIZER_ORDERED_VIEWS |
+                    VKD3D_SHADER_META_FLAG_USES_RAY_QUERY)) &&
+            (spirv->meta.flags & VKD3D_SHADER_META_FLAG_NO_UAV_WRITES))
+    {
+        spirv->meta.flags |= VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS;
+    }
     vkd3d_shader_dump_spirv_shader(hash, spirv);
 
 end:
@@ -2103,6 +2116,7 @@ int vkd3d_shader_compile_dxil_export(const struct vkd3d_shader_code *dxil,
     remap_userdata.num_root_descriptors = num_root_descriptors;
     remap_userdata.quirks = quirks;
     remap_userdata.skip_heap_lowering = false;
+    remap_userdata.has_uav_binding = false;
 
     dxil_spv_converter_set_root_constant_word_count(converter, root_constant_words);
     dxil_spv_converter_set_root_descriptor_count(converter, num_root_descriptors);

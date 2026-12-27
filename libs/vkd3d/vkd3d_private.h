@@ -2399,6 +2399,7 @@ struct d3d12_graphics_pipeline_state
     struct vkd3d_shader_code code[VKD3D_MAX_SHADER_STAGES];
     struct vkd3d_shader_code_debug code_debug[VKD3D_MAX_SHADER_STAGES];
     VkShaderStageFlags stage_flags;
+    VkPipelineStageFlags2 uav_access_stages;
     VkShaderModuleIdentifierEXT identifiers[VKD3D_MAX_SHADER_STAGES];
     VkPipelineShaderStageModuleIdentifierCreateInfoEXT identifier_create_infos[VKD3D_MAX_SHADER_STAGES];
     size_t stage_count;
@@ -3535,7 +3536,8 @@ struct d3d12_command_list_clear_uav_tracking
         bool shader_command;
     } pending_clears[VKD3D_CLEAR_UAV_TRACKING_MAX_CLEARS];
 
-    uint32_t num_pending_image_clears;
+    /* Tracks pending per-resource (image and buffer) ClearUAV ops when !has_global_barrier. */
+    uint32_t num_pending_clears;
     bool has_clear_command;
     bool has_shader_command;
     bool has_global_barrier;
@@ -3572,6 +3574,7 @@ struct d3d12_command_list_sequence
     bool has_post_indirect_barrier_work;
     bool wrote_host_readable;
     VkPipelineStageFlags2 uav_active_stages;
+    VkPipelineStageFlags2 shader_active_stages;
     VkPipelineStageFlags2 uav_active_rtas_build_stages;
     VkPipelineStageFlags2 pending_uav_dst_stages;
     VkAccessFlags2 pending_uav_src_access;
@@ -3878,8 +3881,13 @@ void d3d12_command_list_consume_clear_uav_global_barrier(
 
 struct d3d12_command_list_barrier_batch;
 
-/* A slightly more sophisticated version that allows per-image barriers.
+/* A slightly more sophisticated version that allows per-resource (image and buffer) barriers.
  * Especially for CLEAR stage barriers we may be able to avoid invalidating render target caches / DCC caches. */
+bool d3d12_command_list_consume_clear_uav_barrier_batch_ex(struct d3d12_command_list *list,
+        struct d3d12_command_list_barrier_batch *batch,
+        struct d3d12_resource *resource, VkImageMemoryBarrier2 *vk_resource_barrier,
+        VkPipelineStageFlags2 *buffer_src_stages, VkAccessFlags2 *buffer_src_access,
+        bool full_resource_barrier, bool allow_remove);
 void d3d12_command_list_consume_clear_uav_barrier_batch(struct d3d12_command_list *list,
         struct d3d12_command_list_barrier_batch *batch,
         struct d3d12_resource *resource, VkImageMemoryBarrier2 *vk_resource_barrier);
@@ -3889,8 +3897,8 @@ void d3d12_command_list_register_clear_uav_pending(
 
 static inline bool d3d12_command_list_clear_uav_pending(struct d3d12_command_list *list)
 {
-    /* Buffer clears, and any clear recorded after one, are only tracked by has_global_barrier. */
-    return list->cmd.clear_uav.num_pending_image_clears != 0 || list->cmd.clear_uav.has_global_barrier;
+    /* Unbound/overflowing clears are tracked by has_global_barrier. */
+    return list->cmd.clear_uav.num_pending_clears != 0 || list->cmd.clear_uav.has_global_barrier;
 }
 
 #define VKD3D_DESCRIPTOR_HEAP_META_PUSH_DATA_OFFSET 64
@@ -4613,7 +4621,7 @@ uint32_t vkd3d_breadcrumb_tracer_shader_hash_forces_barrier(
 
 #define VKD3D_BREADCRUMB_FLUSH_BATCHES(list) do { \
     if (VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS)) { \
-        d3d12_command_list_end_transfer_batch(list, true); \
+        d3d12_command_list_end_transfer_batch(list, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT); \
     } \
 } while(0)
 
