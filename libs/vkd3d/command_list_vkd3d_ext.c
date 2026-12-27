@@ -61,6 +61,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_vkd3d_ext_GetVulkanHandle(d3
         return E_INVALIDARG;
 
     *pVkCommandBuffer = command_list->cmd.vk_command_buffer;
+    command_list->cmd.trailing_barrier_stages |= VKD3D_TRAILING_BARRIER_ALL;
+    command_list->cmd.wrote_bindless_writable = true;
+    command_list->cmd.wrote_host_readable = true;
     /* TODO: Do we need to block any attempt to split command buffers here?
      * Might be a problem if DLSS implementation caches the VkCommandBuffer across DLSS invocations. */
     return S_OK;
@@ -106,6 +109,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_vkd3d_ext_LaunchCubinShaderE
     
     vk_procs = &command_list->device->vk_procs;
     VK_CALL(vkCmdCuLaunchKernelNVX(command_list->cmd.vk_command_buffer, &launchInfo));
+    command_list->cmd.trailing_barrier_stages |= VKD3D_TRAILING_BARRIER_ALL;
+    command_list->cmd.wrote_bindless_writable = true;
+    command_list->cmd.wrote_host_readable = true;
     return S_OK;
 }
 
