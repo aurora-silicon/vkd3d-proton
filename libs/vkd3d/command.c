@@ -16865,9 +16865,54 @@ static void d3d12_command_list_subsume_pending_uav_dst_barrier(struct d3d12_comm
     }
 }
 
+static VkPipelineStageFlags2 d3d12_command_list_texture_aliasing_dst_stages(
+        struct d3d12_command_list *list, const struct d3d12_resource *after)
+{
+    bool has_graphics = !!(list->vk_queue_flags & VK_QUEUE_GRAPHICS_BIT);
+    bool has_compute = !!(list->vk_queue_flags & VK_QUEUE_COMPUTE_BIT);
+    VkPipelineStageFlags2 dst_stages = VK_PIPELINE_STAGE_2_COPY_BIT;
+
+    if (has_graphics || has_compute)
+        dst_stages |= VK_PIPELINE_STAGE_2_CLEAR_BIT;
+
+    if (has_graphics)
+    {
+        dst_stages |= VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT;
+        if (after->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            dst_stages |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        if (after->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            dst_stages |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    }
+
+    if (after->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    {
+        VkPipelineStageFlags2 shader_stages = vk_command_list_queue_shader_stages(list, list->vk_queue_flags);
+
+        /* D3D12 requires placed/reserved RT and DS textures to be initialized via Clear,
+         * Copy, or Discard before shader access (and DiscardResource on DIRECT queues
+         * transitions RT/DS attachments on their attachment stages). Keep fragment/compute
+         * UAV stages in case an app overwrites an RT|UAV texture directly via ClearUAV or
+         * a fullscreen PS/CS pass, while dropping pre-rasterization stages so vertex/tiling
+         * work is not serialized behind the aliasing barrier. */
+        if (after->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            shader_stages &= ~VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+
+        dst_stages |= shader_stages;
+    }
+    else if (has_compute && d3d12_resource_desc_is_sampler_feedback(&after->desc))
+    {
+        dst_stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    }
+
+    return dst_stages;
+}
+
 static void d3d12_command_list_add_aliasing_barrier(struct d3d12_command_list *list,
         struct d3d12_command_list_barrier_batch *batch, const struct d3d12_resource *after)
 {
+    VkPipelineStageFlags2 alias_dst_stages;
     VkAccessFlags2 alias_dst_access;
 
     /* Aliasing barriers in D3D12 are extremely weird and don't behave like you would expect.
@@ -16882,20 +16927,24 @@ static void d3d12_command_list_add_aliasing_barrier(struct d3d12_command_list *l
          * etc. In all those cases we will handle UNDEFINED layouts. Making memory visible is redundant at this stage,
          * since memory only needs to be available to perform transition away from UNDEFINED.
          * Thus, at the very least, we need srcAccessMask to be correct in the aliasing barrier.
+         * Narrow dstStageMask to the stages that can initialize the aliased texture on this queue
+         * (plus execution-chain src stages for UNDEFINED layout transitions).
          * Do not consume clear_uav tracking here: dstAccessMask stays 0, so pending ClearUAV
          * visibility for unrelated resources remains tracked while ALL_COMMANDS + MEMORY_WRITE
          * still makes any prior ClearUAV writes on the aliased memory available. */
+        alias_dst_stages = d3d12_command_list_texture_aliasing_dst_stages(list, after);
         alias_dst_access = 0;
     }
     else
     {
+        alias_dst_stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         alias_dst_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
 
         /* ALL_COMMANDS(MEMORY_WRITE) -> ALL_COMMANDS(MEMORY_READ | MEMORY_WRITE) strictly subsumes
          * any pending deferred UAV destination barriers and pending ClearUAV visibility. */
         d3d12_command_list_subsume_pending_uav_dst_barrier(list,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, alias_dst_access);
+                alias_dst_stages, alias_dst_access);
         list->cmd.clear_uav.num_pending_clears = 0;
         list->cmd.clear_uav.has_clear_command = false;
         list->cmd.clear_uav.has_shader_command = false;
@@ -16906,7 +16955,7 @@ static void d3d12_command_list_add_aliasing_barrier(struct d3d12_command_list *l
 
     d3d12_command_list_barrier_batch_add_global_transition(list, batch,
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, alias_dst_access);
+            alias_dst_stages, alias_dst_access);
 }
 
 static bool d3d12_command_list_has_pending_uav_dst_overlap(const struct d3d12_command_list *list,
