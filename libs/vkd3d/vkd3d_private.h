@@ -3593,7 +3593,9 @@ struct d3d12_command_list_sequence
     uint8_t trailing_barrier_stages;
     VkPipelineStageFlags2 uav_active_stages;
     VkPipelineStageFlags2 srv_active_stages;
+    VkPipelineStageFlags2 srv_compute_chained_stages;
     VkPipelineStageFlags2 shader_active_stages;
+    VkPipelineStageFlags2 shader_compute_chained_stages;
     VkPipelineStageFlags2 uav_active_rtas_build_stages;
     VkPipelineStageFlags2 rtas_trace_active_stages;
     VkPipelineStageFlags2 pending_uav_dst_stages;
@@ -3602,6 +3604,9 @@ struct d3d12_command_list_sequence
     VkAccessFlags2 pending_uav_dst_rtas_src_access;
     VkAccessFlags2 pending_uav_dst_rtas_access;
     VkPipelineStageFlags2 pending_rtas_war_src_stages;
+    VkPipelineStageFlags2 pending_tiler_sync_stages;
+    VkAccessFlags2 pending_tiler_sync_src_access;
+    VkAccessFlags2 pending_tiler_sync_dst_access;
     bool uav_active_rtas_read;
     bool omitted_dgc_preprocess;
     bool omitted_rt_pipeline_stage;
