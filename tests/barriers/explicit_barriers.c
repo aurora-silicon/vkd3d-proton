@@ -503,17 +503,33 @@ struct vkd3d_format
     VkImageAspectFlags vk_aspect_mask;
 };
 
+enum
+{
+    DXGI_FORMAT_UNKNOWN = 0,
+    DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE = 189,
+    DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE = 190,
+};
+
+typedef struct D3D12_RESOURCE_DESC1
+{
+    D3D12_RESOURCE_DIMENSION Dimension;
+    uint64_t Width;
+    uint16_t DepthOrArraySize;
+    uint16_t MipLevels;
+    uint32_t Format;
+    uint32_t Flags;
+} D3D12_RESOURCE_DESC1;
+
+static inline bool d3d12_resource_desc_is_sampler_feedback(const D3D12_RESOURCE_DESC1 *desc)
+{
+    return desc->Format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE ||
+            desc->Format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE;
+}
+
 struct d3d12_resource
 {
     uint32_t buffer_binding_pending;
-    struct
-    {
-        D3D12_RESOURCE_DIMENSION Dimension;
-        uint64_t Width;
-        uint16_t DepthOrArraySize;
-        uint16_t MipLevels;
-        uint32_t Flags;
-    } desc;
+    D3D12_RESOURCE_DESC1 desc;
     struct
     {
         VkBuffer vk_buffer;
@@ -1716,13 +1732,38 @@ static void test_aliasing_and_clear_uav_barriers(void)
     struct d3d12_device dev = make_full_device();
     struct d3d12_command_list cl = make_cl(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
             VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 0x7001);
+    struct d3d12_command_list compute_cl = make_cl(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 0x7002);
+    struct d3d12_command_list copy_cl = make_cl(&dev, D3D12_COMMAND_LIST_TYPE_COPY,
+            VK_QUEUE_TRANSFER_BIT, 0x7003);
     struct d3d12_command_list_barrier_batch batch;
-    struct d3d12_resource tex, buf;
+    struct d3d12_resource tex, tex_ds, tex_plain, tex_rt_uav, tex_uav, tex_sf, buf;
+    VkPipelineStageFlags2 gfx_xfer = VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_CLEAR_BIT |
+            VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+            VK_PIPELINE_STAGE_2_BLIT_BIT;
     VkMemoryBarrier2 mem;
 
     memset(&tex, 0, sizeof(tex));
     tex.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     tex.desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+    tex_ds = tex;
+    tex_ds.desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+    tex_plain = tex;
+    tex_plain.desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    tex_rt_uav = tex;
+    tex_rt_uav.desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    tex_uav = tex;
+    tex_uav.desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    tex_sf = tex;
+    tex_sf.desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    tex_sf.desc.Format = DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE;
 
     memset(&buf, 0, sizeof(buf));
     buf.desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -1755,7 +1796,8 @@ static void test_aliasing_and_clear_uav_barriers(void)
     assert(!cl.cmd.clear_uav.has_clear_command && !cl.cmd.clear_uav.has_shader_command &&
             !cl.cmd.clear_uav.has_global_barrier);
 
-    /* Texture aliasing keeps dstAccessMask == 0 and preserves unrelated pending ClearUAV / deferred UAV. */
+    /* Pure RT texture aliasing narrows dstStageMask to transfer + COLOR_ATTACHMENT_OUTPUT,
+     * keeps dstAccessMask == 0, and preserves unrelated pending ClearUAV / deferred UAV. */
     cl.cmd.clear_uav.has_clear_command = true;
     cl.cmd.clear_uav.num_pending_clears = 1;
     cl.cmd.clear_uav.has_visible_clear_stage = true;
@@ -1770,12 +1812,130 @@ static void test_aliasing_and_clear_uav_barriers(void)
     assert(g_call_count == 1 && g_calls[0].mem_count == 1);
     assert(g_calls[0].mem[0].srcStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     assert(g_calls[0].mem[0].srcAccessMask == VK_ACCESS_2_MEMORY_WRITE_BIT);
-    assert(g_calls[0].mem[0].dstStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    assert(g_calls[0].mem[0].dstStageMask == (gfx_xfer | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT));
     assert(g_calls[0].mem[0].dstAccessMask == 0);
     assert(cl.cmd.clear_uav.has_clear_command);
     assert(cl.cmd.clear_uav.num_pending_clears == 1);
     assert(!cl.cmd.clear_uav.has_visible_clear_stage);
     assert(cl.cmd.pending_uav_dst_stages == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+
+    /* Pure DS texture aliasing targets transfer + EARLY/LATE_FRAGMENT_TESTS only. */
+    reset_recorded_calls();
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_add_aliasing_barrier(&cl, &batch, &tex_ds);
+    d3d12_command_list_barrier_batch_end(&cl, &batch);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].srcStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    assert(g_calls[0].mem[0].srcAccessMask == VK_ACCESS_2_MEMORY_WRITE_BIT);
+    assert(g_calls[0].mem[0].dstStageMask == (gfx_xfer |
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT));
+    assert(g_calls[0].mem[0].dstAccessMask == 0);
+
+    /* Plain SRV/COPY texture aliasing targets transfer stages only (no RT/DS/shader stages). */
+    reset_recorded_calls();
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_add_aliasing_barrier(&cl, &batch, &tex_plain);
+    d3d12_command_list_barrier_batch_end(&cl, &batch);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].dstStageMask == gfx_xfer);
+    assert(g_calls[0].mem[0].dstAccessMask == 0);
+
+    /* RT|UAV texture aliasing keeps COLOR_ATTACHMENT_OUTPUT + FS + CS (lazily omitting RT
+     * until RT pipelines exist) while omitting PRE_RASTERIZATION_SHADERS so vertex/tiling can overlap. */
+    reset_recorded_calls();
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_add_aliasing_barrier(&cl, &batch, &tex_rt_uav);
+    d3d12_command_list_barrier_batch_end(&cl, &batch);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].dstStageMask == (gfx_xfer |
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+    assert(!(g_calls[0].mem[0].dstStageMask & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT));
+    assert(cl.cmd.omitted_rt_pipeline_stage);
+    assert(g_calls[0].mem[0].dstAccessMask == 0);
+
+    /* Once RT pipelines exist on the device, UAV texture aliasing includes RAY_TRACING_SHADER_BIT_KHR. */
+    dev.device_has_rt_pipelines = 1;
+    reset_recorded_calls();
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_add_aliasing_barrier(&cl, &batch, &tex_rt_uav);
+    d3d12_command_list_barrier_batch_end(&cl, &batch);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].dstStageMask == (gfx_xfer |
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR));
+    assert(!(g_calls[0].mem[0].dstStageMask & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT));
+    assert(g_calls[0].mem[0].dstAccessMask == 0);
+
+    /* Pure UAV texture (no RT/DS) includes full queue shader stages on DIRECT and
+     * stays compute+transfer only on COMPUTE queues. */
+    reset_recorded_calls();
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_add_aliasing_barrier(&cl, &batch, &tex_uav);
+    d3d12_command_list_barrier_batch_end(&cl, &batch);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].dstStageMask == (gfx_xfer |
+            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR));
+    assert(g_calls[0].mem[0].dstAccessMask == 0);
+
+    reset_recorded_calls();
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_add_aliasing_barrier(&compute_cl, &batch, &tex_uav);
+    d3d12_command_list_barrier_batch_end(&compute_cl, &batch);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].dstStageMask == (VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_CLEAR_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR));
+    assert(g_calls[0].mem[0].dstAccessMask == 0);
+
+    /* Sampler feedback texture without ALLOW_UNORDERED_ACCESS still includes COMPUTE_SHADER_BIT. */
+    reset_recorded_calls();
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_add_aliasing_barrier(&cl, &batch, &tex_sf);
+    d3d12_command_list_barrier_batch_end(&cl, &batch);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].dstStageMask == (gfx_xfer | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+    assert(g_calls[0].mem[0].dstAccessMask == 0);
+
+    reset_recorded_calls();
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_add_aliasing_barrier(&compute_cl, &batch, &tex_sf);
+    d3d12_command_list_barrier_batch_end(&compute_cl, &batch);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].dstStageMask == (VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_CLEAR_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+    assert(g_calls[0].mem[0].dstAccessMask == 0);
+
+    /* COPY-only queue emits COPY_BIT only (no CLEAR/RESOLVE/BLIT/shader bits). */
+    reset_recorded_calls();
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_add_aliasing_barrier(&copy_cl, &batch, &tex_rt_uav);
+    d3d12_command_list_barrier_batch_end(&copy_cl, &batch);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].dstStageMask == VK_PIPELINE_STAGE_2_COPY_BIT);
+    assert(g_calls[0].mem[0].dstAccessMask == 0);
+
+    /* Multiple texture aliasing barriers in one batch coalesce their narrowed dstStageMasks. */
+    reset_recorded_calls();
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_add_aliasing_barrier(&cl, &batch, &tex);
+    d3d12_command_list_add_aliasing_barrier(&cl, &batch, &tex_ds);
+    d3d12_command_list_barrier_batch_end(&cl, &batch);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].dstStageMask == (gfx_xfer |
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT));
+    assert(g_calls[0].mem[0].dstAccessMask == 0);
 
     /* Buffer / NULL aliasing emits MEMORY_READ | MEMORY_WRITE (without redundant SHADER_READ|WRITE
      * or CLEAR_BIT) and subsumes both deferred UAV and pending ClearUAV tracking. */
