@@ -5855,10 +5855,10 @@ static bool d3d12_pipeline_state_validate_gs_input_toplogy(struct d3d12_pipeline
     }
 }
 
-static VkPipelineStageFlags2 d3d12_pipeline_state_graphics_compute_uav_write_stages(
+static VkPipelineStageFlags2 d3d12_pipeline_state_graphics_compute_uav_access_stages(
         const struct d3d12_graphics_pipeline_state *graphics)
 {
-    VkPipelineStageFlags2 uav_write_stages = 0;
+    VkPipelineStageFlags2 uav_access_stages = 0;
     VkShaderStageFlags seen_stages = 0;
     VkShaderStageFlags unseen_stages;
     unsigned int i;
@@ -5867,12 +5867,14 @@ static VkPipelineStageFlags2 d3d12_pipeline_state_graphics_compute_uav_write_sta
     {
         VkShaderStageFlagBits stage = graphics->stages[i].stage;
         seen_stages |= stage;
-        if (!(graphics->code[i].meta.flags & VKD3D_SHADER_META_FLAG_NO_UAV_WRITES))
+        if ((graphics->code[i].meta.flags & (VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS |
+                VKD3D_SHADER_META_FLAG_USES_RASTERIZER_ORDERED_VIEWS |
+                VKD3D_SHADER_META_FLAG_USES_RAY_QUERY)) != VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS)
         {
             if (stage == VK_SHADER_STAGE_FRAGMENT_BIT)
-                uav_write_stages |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                uav_access_stages |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
             else
-                uav_write_stages |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+                uav_access_stages |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
         }
     }
 
@@ -5882,12 +5884,12 @@ static VkPipelineStageFlags2 d3d12_pipeline_state_graphics_compute_uav_write_sta
                 ? (graphics->stage_flags & ~seen_stages)
                 : graphics->stage_flags;
         if (!unseen_stages || (unseen_stages & ~VK_SHADER_STAGE_FRAGMENT_BIT))
-            uav_write_stages |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+            uav_access_stages |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
         if (!unseen_stages || (unseen_stages & VK_SHADER_STAGE_FRAGMENT_BIT))
-            uav_write_stages |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            uav_access_stages |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     }
 
-    return uav_write_stages;
+    return uav_access_stages;
 }
 
 static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_state *state,
@@ -5996,7 +5998,7 @@ static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_s
             vk_prepend_struct(&graphics->rs_desc, &graphics->rs_line_info);
     }
 
-    graphics->uav_write_stages = d3d12_pipeline_state_graphics_compute_uav_write_stages(graphics);
+    graphics->uav_access_stages = d3d12_pipeline_state_graphics_compute_uav_access_stages(graphics);
 
     return S_OK;
 }
@@ -6307,7 +6309,7 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     /* Defer taking ref-count until completion. */
     state->device = device;
     graphics->stage_count = 0;
-    graphics->uav_write_stages = VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+    graphics->uav_access_stages = VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     graphics->primitive_topology_type = desc->primitive_topology_type;
 

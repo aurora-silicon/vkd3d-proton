@@ -2399,7 +2399,7 @@ struct d3d12_graphics_pipeline_state
     struct vkd3d_shader_code code[VKD3D_MAX_SHADER_STAGES];
     struct vkd3d_shader_code_debug code_debug[VKD3D_MAX_SHADER_STAGES];
     VkShaderStageFlags stage_flags;
-    VkPipelineStageFlags2 uav_write_stages;
+    VkPipelineStageFlags2 uav_access_stages;
     VkShaderModuleIdentifierEXT identifiers[VKD3D_MAX_SHADER_STAGES];
     VkPipelineShaderStageModuleIdentifierCreateInfoEXT identifier_create_infos[VKD3D_MAX_SHADER_STAGES];
     size_t stage_count;
@@ -3537,7 +3537,7 @@ struct d3d12_command_list_clear_uav_tracking
     } pending_clears[VKD3D_CLEAR_UAV_TRACKING_MAX_CLEARS];
 
     /* Tracks pending per-resource (image and buffer) ClearUAV ops when !has_global_barrier. */
-    uint32_t num_pending_image_clears;
+    uint32_t num_pending_clears;
     bool has_clear_command;
     bool has_shader_command;
     bool has_global_barrier;
@@ -3574,6 +3574,7 @@ struct d3d12_command_list_sequence
     bool has_post_indirect_barrier_work;
     bool wrote_host_readable;
     VkPipelineStageFlags2 uav_active_stages;
+    VkPipelineStageFlags2 shader_active_stages;
     VkPipelineStageFlags2 uav_active_rtas_build_stages;
     VkPipelineStageFlags2 pending_uav_dst_stages;
     VkAccessFlags2 pending_uav_src_access;
@@ -3897,7 +3898,7 @@ void d3d12_command_list_register_clear_uav_pending(
 static inline bool d3d12_command_list_clear_uav_pending(struct d3d12_command_list *list)
 {
     /* Unbound/overflowing clears are tracked by has_global_barrier. */
-    return list->cmd.clear_uav.num_pending_image_clears != 0 || list->cmd.clear_uav.has_global_barrier;
+    return list->cmd.clear_uav.num_pending_clears != 0 || list->cmd.clear_uav.has_global_barrier;
 }
 
 #define VKD3D_DESCRIPTOR_HEAP_META_PUSH_DATA_OFFSET 64
