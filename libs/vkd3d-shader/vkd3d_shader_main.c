@@ -756,6 +756,352 @@ bool vkd3d_shader_hash_range_parse_line(char *line,
     return true;
 }
 
+static bool vkd3d_shader_spirv_is_safe_local_storage_class(SpvStorageClass storage_class)
+{
+    switch (storage_class)
+    {
+        case SpvStorageClassFunction:
+        case SpvStorageClassPrivate:
+        case SpvStorageClassOutput:
+        case SpvStorageClassWorkgroup:
+        case SpvStorageClassTaskPayloadWorkgroupEXT:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+static bool vkd3d_shader_spirv_has_no_uav_writes(const uint32_t *spirv, size_t spirv_words)
+{
+    enum
+    {
+        ID_KIND_UNKNOWN = 0,
+        ID_KIND_SAFE_LOCAL_PTR_TYPE = 1,
+        ID_KIND_SAFE_LOCAL_PTR = 2,
+    };
+    uint32_t nonsemantic_ext_ids[8];
+    unsigned int nonsemantic_ext_count = 0;
+    uint32_t glsl_ext_id = 0;
+    uint8_t stack_ids[4096];
+    uint8_t *id_kind = NULL;
+    bool in_function = false;
+    bool saw_function = false;
+    bool result = false;
+    uint32_t bound;
+    size_t offset = 5;
+
+    if (!spirv || spirv_words < 5 || spirv[0] != SpvMagicNumber)
+        return false;
+
+    bound = spirv[3];
+    if (bound == 0 || bound > (1u << 22))
+        return false;
+
+    if (bound <= ARRAY_SIZE(stack_ids))
+    {
+        memset(stack_ids, 0, bound);
+        id_kind = stack_ids;
+    }
+    else
+    {
+        id_kind = vkd3d_calloc(bound, sizeof(*id_kind));
+        if (!id_kind)
+            return false;
+    }
+
+    while (offset < spirv_words)
+    {
+        unsigned int count = (spirv[offset] >> 16) & 0xffff;
+        SpvOp op = spirv[offset] & 0xffff;
+
+        if (count == 0 || offset + count > spirv_words)
+            goto fail;
+
+        if (!in_function)
+        {
+            if (op == SpvOpFunction)
+            {
+                in_function = true;
+                saw_function = true;
+            }
+            else if (op == SpvOpCapability && count == 2)
+            {
+                SpvCapability capability = spirv[offset + 1];
+                if (capability == SpvCapabilityLinkage || capability == SpvCapabilityKernel)
+                    goto fail;
+            }
+            else if (op == SpvOpExtInstImport && count >= 3)
+            {
+                uint32_t ext_id = spirv[offset + 1];
+                const char *name = (const char *)&spirv[offset + 2];
+                size_t max_len = (size_t)(count - 2) * sizeof(uint32_t);
+
+                if (ext_id < bound && memchr(name, '\0', max_len))
+                {
+                    if (!strcmp(name, "GLSL.std.450"))
+                        glsl_ext_id = ext_id;
+                    else if (!strncmp(name, "NonSemantic.", 12) &&
+                            nonsemantic_ext_count < ARRAY_SIZE(nonsemantic_ext_ids))
+                        nonsemantic_ext_ids[nonsemantic_ext_count++] = ext_id;
+                }
+            }
+            else if (op == SpvOpTypePointer && count == 4)
+            {
+                uint32_t type_id = spirv[offset + 1];
+                SpvStorageClass storage_class = spirv[offset + 2];
+                if (type_id < bound && vkd3d_shader_spirv_is_safe_local_storage_class(storage_class))
+                    id_kind[type_id] = ID_KIND_SAFE_LOCAL_PTR_TYPE;
+            }
+            else if (op == SpvOpTypeUntypedPointerKHR && count == 3)
+            {
+                uint32_t type_id = spirv[offset + 1];
+                SpvStorageClass storage_class = spirv[offset + 2];
+                if (type_id < bound && vkd3d_shader_spirv_is_safe_local_storage_class(storage_class))
+                    id_kind[type_id] = ID_KIND_SAFE_LOCAL_PTR_TYPE;
+            }
+            else if ((op == SpvOpVariable || op == SpvOpUntypedVariableKHR) && count >= 4)
+            {
+                uint32_t type_id = spirv[offset + 1];
+                uint32_t var_id = spirv[offset + 2];
+                SpvStorageClass storage_class = spirv[offset + 3];
+                if (type_id < bound && var_id < bound &&
+                        id_kind[type_id] == ID_KIND_SAFE_LOCAL_PTR_TYPE &&
+                        vkd3d_shader_spirv_is_safe_local_storage_class(storage_class))
+                    id_kind[var_id] = ID_KIND_SAFE_LOCAL_PTR;
+            }
+
+            offset += count;
+            continue;
+        }
+
+        switch (op)
+        {
+            case SpvOpVariable:
+            case SpvOpUntypedVariableKHR:
+            {
+                SpvStorageClass storage_class;
+                uint32_t type_id, var_id;
+
+                if (count < 4)
+                    goto fail;
+                type_id = spirv[offset + 1];
+                var_id = spirv[offset + 2];
+                storage_class = spirv[offset + 3];
+                if (type_id < bound && var_id < bound &&
+                        id_kind[type_id] == ID_KIND_SAFE_LOCAL_PTR_TYPE &&
+                        vkd3d_shader_spirv_is_safe_local_storage_class(storage_class))
+                    id_kind[var_id] = ID_KIND_SAFE_LOCAL_PTR;
+                break;
+            }
+
+            case SpvOpFunctionParameter:
+            case SpvOpAccessChain:
+            case SpvOpInBoundsAccessChain:
+            case SpvOpPtrAccessChain:
+            case SpvOpInBoundsPtrAccessChain:
+            case SpvOpUntypedAccessChainKHR:
+            case SpvOpUntypedInBoundsAccessChainKHR:
+            case SpvOpUntypedPtrAccessChainKHR:
+            case SpvOpUntypedInBoundsPtrAccessChainKHR:
+            case SpvOpCopyObject:
+            case SpvOpSelect:
+            case SpvOpPhi:
+            {
+                uint32_t type_id, res_id;
+
+                if (count < 3)
+                    goto fail;
+                type_id = spirv[offset + 1];
+                res_id = spirv[offset + 2];
+                if (type_id < bound && res_id < bound &&
+                        id_kind[type_id] == ID_KIND_SAFE_LOCAL_PTR_TYPE)
+                    id_kind[res_id] = ID_KIND_SAFE_LOCAL_PTR;
+                break;
+            }
+
+            case SpvOpStore:
+            case SpvOpCopyMemory:
+            case SpvOpCopyMemorySized:
+            {
+                uint32_t ptr_id;
+
+                if (count < 3)
+                    goto fail;
+                ptr_id = spirv[offset + 1];
+                if (ptr_id >= bound || id_kind[ptr_id] != ID_KIND_SAFE_LOCAL_PTR)
+                    goto fail;
+                break;
+            }
+
+            case SpvOpAtomicStore:
+            case SpvOpAtomicFlagClear:
+            {
+                uint32_t ptr_id;
+
+                if (count < 4)
+                    goto fail;
+                ptr_id = spirv[offset + 1];
+                if (ptr_id >= bound || id_kind[ptr_id] != ID_KIND_SAFE_LOCAL_PTR)
+                    goto fail;
+                break;
+            }
+
+            case SpvOpAtomicLoad:
+                break;
+
+            case SpvOpAtomicExchange:
+            case SpvOpAtomicCompareExchange:
+            case SpvOpAtomicCompareExchangeWeak:
+            case SpvOpAtomicIIncrement:
+            case SpvOpAtomicIDecrement:
+            case SpvOpAtomicIAdd:
+            case SpvOpAtomicISub:
+            case SpvOpAtomicSMin:
+            case SpvOpAtomicUMin:
+            case SpvOpAtomicSMax:
+            case SpvOpAtomicUMax:
+            case SpvOpAtomicAnd:
+            case SpvOpAtomicOr:
+            case SpvOpAtomicXor:
+            case SpvOpAtomicFlagTestAndSet:
+            case SpvOpAtomicFMinEXT:
+            case SpvOpAtomicFMaxEXT:
+            case SpvOpAtomicFAddEXT:
+            {
+                uint32_t ptr_id;
+
+                if (count < 4)
+                    goto fail;
+                ptr_id = spirv[offset + 3];
+                if (ptr_id >= bound || id_kind[ptr_id] != ID_KIND_SAFE_LOCAL_PTR)
+                    goto fail;
+                break;
+            }
+
+            case SpvOpImageWrite:
+            case SpvOpImageTexelPointer:
+            case SpvOpGroupAsyncCopy:
+                goto fail;
+
+            case SpvOpExtInst:
+            case SpvOpExtInstWithForwardRefsKHR:
+            {
+                uint32_t set_id, inst;
+                bool is_nonsemantic = false;
+                unsigned int i;
+
+                if (count < 5)
+                    goto fail;
+
+                set_id = spirv[offset + 3];
+                inst = spirv[offset + 4];
+
+                if (op == SpvOpExtInst && glsl_ext_id && set_id == glsl_ext_id)
+                {
+                    /* GLSL.std.450 Modf (35) and Frexp (51) write through their pointer operand. */
+                    if (inst == 35 || inst == 51)
+                    {
+                        uint32_t ptr_id;
+                        if (count < 7)
+                            goto fail;
+                        ptr_id = spirv[offset + 6];
+                        if (ptr_id >= bound || id_kind[ptr_id] != ID_KIND_SAFE_LOCAL_PTR)
+                            goto fail;
+                    }
+                    else if (inst < 1 || inst > 81)
+                    {
+                        goto fail;
+                    }
+                    break;
+                }
+
+                for (i = 0; i < nonsemantic_ext_count; i++)
+                {
+                    if (nonsemantic_ext_ids[i] == set_id)
+                    {
+                        is_nonsemantic = true;
+                        break;
+                    }
+                }
+                if (!is_nonsemantic)
+                    goto fail;
+                break;
+            }
+
+            /* Explicitly whitelisted read-only or non-UAV-writing extension opcodes. */
+            case SpvOpTerminateInvocation:
+            case SpvOpUntypedArrayLengthKHR:
+            case SpvOpUntypedPrefetchKHR:
+            case SpvOpGroupNonUniformRotateKHR:
+            case SpvOpConvertUToAccelerationStructureKHR:
+            case SpvOpSDotKHR:
+            case SpvOpUDotKHR:
+            case SpvOpSUDotKHR:
+            case SpvOpSDotAccSatKHR:
+            case SpvOpUDotAccSatKHR:
+            case SpvOpSUDotAccSatKHR:
+            case SpvOpCooperativeMatrixLoadKHR:
+            case SpvOpCooperativeMatrixMulAddKHR:
+            case SpvOpCooperativeMatrixLengthKHR:
+            case SpvOpCooperativeMatrixConvertNV:
+            case SpvOpRayQueryInitializeKHR:
+            case SpvOpRayQueryTerminateKHR:
+            case SpvOpRayQueryGenerateIntersectionKHR:
+            case SpvOpRayQueryConfirmIntersectionKHR:
+            case SpvOpRayQueryProceedKHR:
+            case SpvOpRayQueryGetIntersectionTypeKHR:
+            case SpvOpRayQueryGetIntersectionTriangleVertexPositionsKHR:
+            case SpvOpRayQueryGetRayTMinKHR:
+            case SpvOpRayQueryGetRayFlagsKHR:
+            case SpvOpRayQueryGetIntersectionTKHR:
+            case SpvOpRayQueryGetIntersectionInstanceCustomIndexKHR:
+            case SpvOpRayQueryGetIntersectionInstanceIdKHR:
+            case SpvOpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
+            case SpvOpRayQueryGetIntersectionGeometryIndexKHR:
+            case SpvOpRayQueryGetIntersectionPrimitiveIndexKHR:
+            case SpvOpRayQueryGetIntersectionBarycentricsKHR:
+            case SpvOpRayQueryGetIntersectionFrontFaceKHR:
+            case SpvOpRayQueryGetIntersectionCandidateAABBOpaqueKHR:
+            case SpvOpRayQueryGetIntersectionObjectRayDirectionKHR:
+            case SpvOpRayQueryGetIntersectionObjectRayOriginKHR:
+            case SpvOpRayQueryGetWorldRayDirectionKHR:
+            case SpvOpRayQueryGetWorldRayOriginKHR:
+            case SpvOpRayQueryGetIntersectionObjectToWorldKHR:
+            case SpvOpRayQueryGetIntersectionWorldToObjectKHR:
+            case SpvOpReadClockKHR:
+            case SpvOpGroupNonUniformQuadAllKHR:
+            case SpvOpGroupNonUniformQuadAnyKHR:
+            case SpvOpBufferPointerEXT:
+            case SpvOpEmitMeshTasksEXT:
+            case SpvOpSetMeshOutputsEXT:
+            case SpvOpGroupNonUniformPartitionNV:
+            case SpvOpDemoteToHelperInvocation:
+            case SpvOpIsHelperInvocationEXT:
+            case SpvOpRawAccessChainNV:
+            case SpvOpAssumeTrueKHR:
+            case SpvOpExpectKHR:
+            case SpvOpFDot2MixAcc32VALVE:
+                break;
+
+            default:
+                /* Fail closed on OpenCL pipe/enqueue ops and any unrecognized extension opcode. */
+                if ((op >= SpvOpReadPipe && op <= SpvOpBuildNDRange) || op >= 4096)
+                    goto fail;
+                break;
+        }
+
+        offset += count;
+    }
+
+    result = saw_function;
+
+fail:
+    if (id_kind && id_kind != stack_ids)
+        vkd3d_free(id_kind);
+    return result;
+}
+
 void vkd3d_shader_extract_feature_meta(struct vkd3d_shader_code *code)
 {
     SpvExecutionModel execution_model = SpvExecutionModelMax;
@@ -1014,6 +1360,10 @@ void vkd3d_shader_extract_feature_meta(struct vkd3d_shader_code *code)
 
         offset += count;
     }
+
+    if ((code->size % sizeof(uint32_t)) == 0 &&
+            vkd3d_shader_spirv_has_no_uav_writes(spirv, spirv_words))
+        meta |= VKD3D_SHADER_META_FLAG_NO_UAV_WRITES;
 
     code->meta.flags |= meta;
 }
