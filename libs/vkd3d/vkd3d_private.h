@@ -4164,7 +4164,6 @@ enum vkd3d_wait_semaphore_flags
 {
     VKD3D_WAIT_SEMAPHORES_EXTERNAL        = (1u << 0),
     VKD3D_WAIT_SEMAPHORES_SERIALIZING     = (1u << 1),
-    VKD3D_WAIT_SEMAPHORES_SPARSE_INIT     = (1u << 2),
 };
 
 struct vkd3d_fence_virtual_wait
@@ -4261,6 +4260,7 @@ struct d3d12_command_queue
         VkSparseImageMemoryBindInfo *image_binds;
         VkSparseImageOpaqueMemoryBindInfo *image_opaque_binds;
         uint32_t total_tiles;
+        uint64_t init_timeline_value;
 
         struct
         {

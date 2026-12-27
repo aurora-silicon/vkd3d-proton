@@ -20,6 +20,7 @@
 
 #define VK_NULL_HANDLE 0ull
 #define VK_SUCCESS 0
+#define VK_ERROR_OUT_OF_HOST_MEMORY (-1)
 #define VK_ERROR_DEVICE_LOST (-4)
 #define VK_CALL(x) (vk_procs->x)
 #define VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(d, cond, vr) do { (void)(d); (void)(cond); (void)(vr); } while (0)
@@ -51,6 +52,16 @@ typedef uint64_t VkCommandPool;
 typedef uint64_t VkCommandBuffer;
 typedef uint64_t UINT64;
 
+typedef struct mock_d3d12_fence
+{
+    bool is_shared;
+} d3d12_fence_iface;
+
+static inline bool is_shared_ID3D12Fence1(d3d12_fence_iface *fence)
+{
+    return fence->is_shared;
+}
+
 enum vkd3d_queue_family_type
 {
     VKD3D_QUEUE_FAMILY_GRAPHICS = 0,
@@ -65,7 +76,6 @@ enum vkd3d_wait_semaphore_flags
 {
     VKD3D_WAIT_SEMAPHORES_EXTERNAL    = (1u << 0),
     VKD3D_WAIT_SEMAPHORES_SERIALIZING = (1u << 1),
-    VKD3D_WAIT_SEMAPHORES_SPARSE_INIT = (1u << 2),
 };
 
 typedef struct VkSemaphoreSubmitInfo
@@ -137,6 +147,11 @@ typedef struct VkBindSparseInfo
     uint32_t signalSemaphoreCount;
     const VkSemaphore *pSignalSemaphores;
 } VkBindSparseInfo;
+
+static inline void *vkd3d_malloc(size_t size)
+{
+    return malloc(size);
+}
 
 static inline void *vkd3d_calloc(size_t count, size_t size)
 {
@@ -293,9 +308,14 @@ struct d3d12_command_queue
     VkSemaphore serializing_semaphore;
     bool serializing_semaphore_signaled;
 
+    size_t wait_fence_count;
+
     VkSemaphoreSubmitInfo *wait_semaphores;
     size_t wait_semaphores_size;
     size_t wait_semaphore_count;
+
+    uint32_t pushed_fence_waits_count;
+    uint32_t reset_fence_waits_count;
 
     struct
     {
@@ -316,18 +336,20 @@ struct d3d12_command_queue
         size_t tracked_size;
         uint32_t tracked_count;
         uint32_t total_tiles;
+        uint64_t init_timeline_value;
     } sparse;
 };
 
 /* Stubs for timeline trace / fence worker helpers called by flush_waiters & flush_bind_sparse. */
 static void d3d12_command_queue_push_fence_waits_to_worker(struct d3d12_command_queue *cq)
 {
-    (void)cq;
+    cq->pushed_fence_waits_count += (uint32_t)cq->wait_fence_count;
 }
 
 static void d3d12_command_queue_reset_fence_waits(struct d3d12_command_queue *cq)
 {
-    (void)cq;
+    cq->reset_fence_waits_count++;
+    cq->wait_fence_count = 0;
 }
 
 static struct vkd3d_queue_timeline_trace_cookie vkd3d_queue_timeline_trace_register_generic_region(
@@ -386,23 +408,26 @@ static HRESULT vkd3d_enqueue_timeline_semaphore(struct vkd3d_fence_worker *w,
 /* ---------------- Mock Vulkan state ---------------- */
 
 #define MAX_SEMAPHORES 64
+#define MAX_RECORDED_WAITS 32
 
 struct mock_vk_state
 {
     pthread_mutex_t lock;
     uint64_t sem_values[MAX_SEMAPHORES];
+    bool auto_complete_bind_sparse;
 
     uint32_t submit_count;
     VkQueue last_submit_queue;
     uint32_t last_submit_wait_count;
-    VkSemaphoreSubmitInfo last_submit_waits[16];
+    VkSemaphoreSubmitInfo last_submit_waits[MAX_RECORDED_WAITS];
     VkSemaphore last_submit_signal_sem;
     uint64_t last_submit_signal_val;
 
     uint32_t bind_sparse_count;
     VkQueue last_bind_sparse_queue;
-    VkSemaphore last_bind_wait_sem;
-    uint64_t last_bind_wait_val;
+    uint32_t last_bind_wait_count;
+    VkSemaphore last_bind_wait_sems[MAX_RECORDED_WAITS];
+    uint64_t last_bind_wait_vals[MAX_RECORDED_WAITS];
     VkSemaphore last_bind_signal_sem;
     uint64_t last_bind_signal_val;
 
@@ -415,6 +440,7 @@ static void mock_vk_reset(void)
 {
     pthread_mutex_lock(&g_vk.lock);
     memset(g_vk.sem_values, 0, sizeof(g_vk.sem_values));
+    g_vk.auto_complete_bind_sparse = true;
     g_vk.submit_count = 0;
     g_vk.last_submit_queue = VK_NULL_HANDLE;
     g_vk.last_submit_wait_count = 0;
@@ -423,8 +449,9 @@ static void mock_vk_reset(void)
     g_vk.last_submit_signal_val = 0;
     g_vk.bind_sparse_count = 0;
     g_vk.last_bind_sparse_queue = VK_NULL_HANDLE;
-    g_vk.last_bind_wait_sem = VK_NULL_HANDLE;
-    g_vk.last_bind_wait_val = 0;
+    g_vk.last_bind_wait_count = 0;
+    memset(g_vk.last_bind_wait_sems, 0, sizeof(g_vk.last_bind_wait_sems));
+    memset(g_vk.last_bind_wait_vals, 0, sizeof(g_vk.last_bind_wait_vals));
     g_vk.last_bind_signal_sem = VK_NULL_HANDLE;
     g_vk.last_bind_signal_val = 0;
     g_vk.wait_idle_count = 0;
@@ -482,20 +509,70 @@ static VkResult mock_vkQueueWaitIdle(VkQueue queue)
 static VkResult mock_vkQueueBindSparse(VkQueue queue, uint32_t bindInfoCount, const VkBindSparseInfo *pBindInfo, VkFence fence)
 {
     const VkTimelineSemaphoreSubmitInfo *tl;
+    uint32_t i, j;
     (void)fence;
     assert(bindInfoCount == 1);
     tl = pBindInfo[0].pNext;
+    assert(tl != NULL && tl->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
+    /* Validate Vulkan timeline semaphore VUIDs */
+    assert(tl->waitSemaphoreValueCount == pBindInfo[0].waitSemaphoreCount);
+    assert(tl->signalSemaphoreValueCount == pBindInfo[0].signalSemaphoreCount);
+    assert(pBindInfo[0].signalSemaphoreCount == 1);
+    if (pBindInfo[0].waitSemaphoreCount == 0)
+    {
+        assert(pBindInfo[0].pWaitSemaphores == NULL);
+        assert(tl->pWaitSemaphoreValues == NULL);
+    }
+    else
+    {
+        assert(pBindInfo[0].pWaitSemaphores != NULL);
+        assert(tl->pWaitSemaphoreValues != NULL);
+    }
+    /* Ensure no duplicate wait semaphores in a single VkBindSparseInfo */
+    for (i = 0; i < pBindInfo[0].waitSemaphoreCount; i++)
+        for (j = i + 1; j < pBindInfo[0].waitSemaphoreCount; j++)
+            assert(pBindInfo[0].pWaitSemaphores[i] != pBindInfo[0].pWaitSemaphores[j]);
+
     pthread_mutex_lock(&g_vk.lock);
     g_vk.bind_sparse_count++;
     g_vk.last_bind_sparse_queue = queue;
-    g_vk.last_bind_wait_sem = pBindInfo[0].pWaitSemaphores[0];
-    g_vk.last_bind_wait_val = tl->pWaitSemaphoreValues[0];
+    g_vk.last_bind_wait_count = pBindInfo[0].waitSemaphoreCount;
+    assert(g_vk.last_bind_wait_count <= ARRAY_SIZE(g_vk.last_bind_wait_sems));
+    for (i = 0; i < g_vk.last_bind_wait_count; i++)
+    {
+        g_vk.last_bind_wait_sems[i] = pBindInfo[0].pWaitSemaphores[i];
+        g_vk.last_bind_wait_vals[i] = tl->pWaitSemaphoreValues[i];
+    }
     g_vk.last_bind_signal_sem = pBindInfo[0].pSignalSemaphores[0];
     g_vk.last_bind_signal_val = tl->pSignalSemaphoreValues[0];
-    if (g_vk.last_bind_signal_sem > 0 && g_vk.last_bind_signal_sem < MAX_SEMAPHORES)
+    if (g_vk.auto_complete_bind_sparse &&
+            g_vk.last_bind_signal_sem > 0 && g_vk.last_bind_signal_sem < MAX_SEMAPHORES)
         g_vk.sem_values[g_vk.last_bind_signal_sem] = g_vk.last_bind_signal_val;
     pthread_mutex_unlock(&g_vk.lock);
     return VK_SUCCESS;
+}
+
+static bool mock_bind_has_wait(VkSemaphore sem, uint64_t val)
+{
+    uint32_t i;
+    for (i = 0; i < g_vk.last_bind_wait_count; i++)
+        if (g_vk.last_bind_wait_sems[i] == sem && g_vk.last_bind_wait_vals[i] == val)
+            return true;
+    return false;
+}
+
+static void queue_dummy_sparse_bind(struct d3d12_command_queue *cq, struct d3d12_resource *res, uint64_t init_tl)
+{
+    d3d12_resource_incref(res);
+    vkd3d_array_reserve((void **)&cq->sparse.buffer_binds, &cq->sparse.buffer_binds_size,
+            cq->sparse.buffer_binds_count + 1, sizeof(*cq->sparse.buffer_binds));
+    memset(&cq->sparse.buffer_binds[cq->sparse.buffer_binds_count++], 0, sizeof(*cq->sparse.buffer_binds));
+    vkd3d_array_reserve((void **)&cq->sparse.tracked, &cq->sparse.tracked_size,
+            cq->sparse.tracked_count + 1, sizeof(*cq->sparse.tracked));
+    cq->sparse.tracked[cq->sparse.tracked_count].resource = res;
+    cq->sparse.tracked[cq->sparse.tracked_count].tile_mask = NULL;
+    cq->sparse.tracked_count++;
+    cq->sparse.init_timeline_value = max(cq->sparse.init_timeline_value, init_tl);
 }
 
 static struct vkd3d_queue *make_queue(struct d3d12_device *dev, uint32_t fam, uint32_t idx,
@@ -597,7 +674,6 @@ static void test_sparse_queue_allocation_shared_family(void)
     dev.queue_families[VKD3D_QUEUE_FAMILY_COMPUTE] = fam1;
     dev.queue_families[VKD3D_QUEUE_FAMILY_TRANSFER] = fam1;
     dev.unique_queue_mask = (1u << VKD3D_QUEUE_FAMILY_GRAPHICS) | (1u << VKD3D_QUEUE_FAMILY_COMPUTE);
-
     dev.internal_sparse_queue = d3d12_device_allocate_vkd3d_queue(fam0, NULL);
     assert(dev.internal_sparse_queue == fam0->queues[0]);
 
@@ -609,12 +685,9 @@ static void test_sparse_queue_allocation_shared_family(void)
 
     assert(direct.vkd3d_queue == fam0->queues[1]);
     assert(direct.sparse_vkd3d_queue == NULL);
-    /* COPY_A and COPY_B get the two completely idle queues (q2, q3). */
     assert(copy_a.sparse_vkd3d_queue == fam0->queues[2]);
     assert(copy_b.sparse_vkd3d_queue == fam0->queues[3]);
-    /* COPY_C spills onto internal_sparse_queue (q0) rather than colliding with DIRECT (q1). */
     assert(copy_c.sparse_vkd3d_queue == fam0->queues[0]);
-    /* COPY_D shares q2 (lowest sparse+virtual count), STILL never colliding with DIRECT (q1). */
     assert(copy_d.sparse_vkd3d_queue == fam0->queues[2]);
     assert(copy_a.sparse_vkd3d_queue != direct.vkd3d_queue);
     assert(copy_b.sparse_vkd3d_queue != direct.vkd3d_queue);
@@ -650,14 +723,12 @@ static void test_sparse_queue_allocation_shared_family(void)
     init_cq(&copy_c, &dev, fam1);
     init_cq(&direct, &dev, fam0);
 
-    /* q1 was reserved for DIRECT, so all 4 queues are still completely isolated! */
     assert(direct.vkd3d_queue == fam0->queues[1]);
     assert(copy_a.sparse_vkd3d_queue == fam0->queues[2]);
     assert(copy_b.sparse_vkd3d_queue == fam0->queues[3]);
     assert(copy_c.sparse_vkd3d_queue == fam0->queues[0]);
     assert(direct.vkd3d_queue->sparse_queue_count == 0);
 
-    /* Destroy DIRECT, create COPY_D, recreate DIRECT: q1 stays reserved for DIRECT. */
     destroy_cq(&direct);
     init_cq(&copy_d, &dev, fam1);
     assert(copy_d.sparse_vkd3d_queue != fam0->queues[1]);
@@ -745,8 +816,9 @@ static void test_sparse_queue_allocation_edge_topologies(void)
     free_family(fam0);
 }
 
-/* Test 3: Selective external wait gathering (A2) and flush_bind_sparse queue dispatch (A1) */
-static void test_selective_sparse_init_wait_and_bind_sparse(void)
+/* Test 3: Direct VkBindSparseInfo waits, per-resource sparse_init_timeline,
+ * non-shared SIGNAL waiter elision, >16 wait heap fallback, and wait preservation. */
+static void test_direct_sparse_waits_and_signal_elision(void)
 {
     const VkSemaphore SEM_MEM_XFER = 20;
     const VkSemaphore SEM_SPARSE_INIT = 21;
@@ -755,7 +827,10 @@ static void test_selective_sparse_init_wait_and_bind_sparse(void)
     struct vkd3d_queue_family_info *fam0, *fam1;
     struct d3d12_command_queue direct, copy_a, copy_b;
     struct d3d12_resource res;
+    d3d12_fence_iface normal_fence = { .is_shared = false };
+    d3d12_fence_iface shared_fence = { .is_shared = true };
     VkSemaphoreSubmitInfo user_wait;
+    uint32_t i;
 
     mock_vk_reset();
     init_device_procs(&dev);
@@ -773,38 +848,49 @@ static void test_selective_sparse_init_wait_and_bind_sparse(void)
     init_cq(&direct, &dev, fam0);
     init_cq(&copy_a, &dev, fam1);
     init_cq(&copy_b, &dev, fam1);
+    atomic_init(&res.refcount, 1);
 
-    /* Case A: ONLY memory_transfers wait is pending (incomplete).
-     * BIND_SPARSE flush_waiters(VKD3D_WAIT_SEMAPHORES_SPARSE_INIT) must NOT submit a wait
-     * and must preserve memory_transfers wait for subsequent ExecuteCommandLists! */
+    /* Case A: Idle queue with pending memory_transfers (42) and unrelated
+     * global sparse_init_timeline (10) on vkd3d_queue->wait_semaphores.
+     * Binding a resource with init_timeline_value == 0 must emit ZERO
+     * vkQueueSubmit2 calls, wait on 0 semaphores in VkBindSparseInfo, and
+     * preserve both global waits on vkd3d_queue->wait_semaphores for EXECUTE. */
     mock_set_sem(SEM_MEM_XFER, 41);
+    mock_set_sem(SEM_SPARSE_INIT, 4);
     vkd3d_add_wait_to_all_queues(&dev, SEM_MEM_XFER, 42);
-
-    d3d12_command_queue_flush_waiters(&copy_b, VKD3D_WAIT_SEMAPHORES_SPARSE_INIT);
-    assert(g_vk.submit_count == 0);
-    assert(copy_b.vkd3d_queue->submission_timeline_count == 0);
-    assert(copy_b.vkd3d_queue->wait_count == 1);
-    assert(copy_b.vkd3d_queue->wait_semaphores[0].semaphore == SEM_MEM_XFER);
-    assert(copy_b.vkd3d_queue->wait_semaphores[0].value == 42);
-
-    /* Case B: Both memory_transfers (42) AND sparse_init_timeline (7) are pending.
-     * VKD3D_WAIT_SEMAPHORES_SPARSE_INIT must flush ONLY sparse_init_timeline (7),
-     * compacting memory_transfers (42) in place on vkd3d_queue->wait_semaphores! */
-    mock_set_sem(SEM_SPARSE_INIT, 6);
-    vkd3d_add_wait_to_all_queues(&dev, SEM_SPARSE_INIT, 7);
+    vkd3d_add_wait_to_all_queues(&dev, SEM_SPARSE_INIT, 10);
     assert(copy_b.vkd3d_queue->wait_count == 2);
 
-    d3d12_command_queue_flush_waiters(&copy_b, VKD3D_WAIT_SEMAPHORES_SPARSE_INIT);
-    assert(g_vk.submit_count == 1);
-    assert(g_vk.last_submit_wait_count == 1);
-    assert(g_vk.last_submit_waits[0].semaphore == SEM_SPARSE_INIT);
-    assert(g_vk.last_submit_waits[0].value == 7);
-    assert(copy_b.vkd3d_queue->wait_count == 1);
-    assert(copy_b.vkd3d_queue->wait_semaphores[0].semaphore == SEM_MEM_XFER);
-    assert(copy_b.vkd3d_queue->wait_semaphores[0].value == 42);
+    queue_dummy_sparse_bind(&copy_b, &res, 0);
+    d3d12_command_queue_flush_bind_sparse(&copy_b);
+    assert(g_vk.submit_count == 0);
+    assert(g_vk.bind_sparse_count == 1);
+    assert(g_vk.last_bind_sparse_queue == copy_b.sparse_vkd3d_queue->vk_queue);
+    assert(g_vk.last_bind_wait_count == 0);
+    assert(g_vk.last_bind_signal_sem == copy_b.vkd3d_queue->submission_timeline);
+    assert(g_vk.last_bind_signal_val == 1);
+    assert(copy_b.last_submission_timeline_value == 1);
+    assert(copy_b.wait_semaphore_count == 1);
+    assert(copy_b.wait_semaphores[0].semaphore == copy_b.vkd3d_queue->submission_timeline);
+    assert(copy_b.wait_semaphores[0].value == 1);
+    assert(copy_b.vkd3d_queue->wait_count == 2);
 
-    /* Case C: Queue-local D3D12 fence wait is STILL flushed by VKD3D_WAIT_SEMAPHORES_SPARSE_INIT,
-     * while memory_transfers (42) remains preserved for ExecuteCommandLists! */
+    /* Case B: Non-shared SIGNAL right after flush_bind_sparse must NOT need
+     * flush_waiters (0 wait-only vkQueueSubmit2!), while shared SIGNAL MUST. */
+    assert(!d3d12_command_queue_signal_needs_flush_waiters(&copy_b, &normal_fence));
+    assert(d3d12_command_queue_signal_needs_flush_waiters(&copy_b, &shared_fence));
+
+    /* Case C: Pending D3D12 Wait() (SEM_USER_FENCE == 9, wait_fence_count == 1)
+     * plus in-flight prior bind (auto_complete_bind_sparse = false) plus
+     * per-resource init_timeline_value == 5:
+     * - Non-shared SIGNAL now NEEDS flush_waiters because wait_fence_count > 0.
+     * - flush_bind_sparse waits directly on ALL THREE (submission_timeline=1
+     *   deduplicated, SEM_USER_FENCE=9, SEM_SPARSE_INIT=5), emits ZERO
+     *   vkQueueSubmit2, pushes wait_fences to fence_worker, resets
+     *   sparse.init_timeline_value to 0, and leaves global SEM_MEM_XFER=42 &
+     *   SEM_SPARSE_INIT=10 intact on vkd3d_queue->wait_semaphores! */
+    g_vk.auto_complete_bind_sparse = false;
+    mock_set_sem(copy_b.vkd3d_queue->submission_timeline, 0);
     mock_set_sem(SEM_USER_FENCE, 8);
     memset(&user_wait, 0, sizeof(user_wait));
     user_wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
@@ -812,66 +898,87 @@ static void test_selective_sparse_init_wait_and_bind_sparse(void)
     user_wait.value = 9;
     user_wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     d3d12_command_queue_add_wait_semaphores(&copy_b, 1, &user_wait);
+    copy_b.wait_fence_count = 1;
+    assert(d3d12_command_queue_signal_needs_flush_waiters(&copy_b, &normal_fence));
 
-    d3d12_command_queue_flush_waiters(&copy_b, VKD3D_WAIT_SEMAPHORES_SPARSE_INIT);
-    assert(g_vk.submit_count == 2);
-    assert(g_vk.last_submit_wait_count == 1);
-    assert(g_vk.last_submit_waits[0].semaphore == SEM_USER_FENCE);
-    assert(g_vk.last_submit_waits[0].value == 9);
-    assert(copy_b.vkd3d_queue->wait_count == 1);
-    assert(copy_b.vkd3d_queue->wait_semaphores[0].semaphore == SEM_MEM_XFER);
-
-    /* Case D: Subsequent ExecuteCommandLists / DRAIN (VKD3D_WAIT_SEMAPHORES_EXTERNAL)
-     * gathers the preserved memory_transfers wait (42) and drains wait_count to 0! */
-    d3d12_command_queue_flush_waiters(&copy_b, VKD3D_WAIT_SEMAPHORES_EXTERNAL);
-    assert(g_vk.submit_count == 3);
-    assert(g_vk.last_submit_wait_count == 1);
-    assert(g_vk.last_submit_waits[0].semaphore == SEM_MEM_XFER);
-    assert(g_vk.last_submit_waits[0].value == 42);
-    assert(copy_b.vkd3d_queue->wait_count == 0);
-
-    /* Case E: flush_bind_sparse dispatches on COPY_A and COPY_B's distinct sparse_vkd3d_queue! */
-    atomic_init(&res.refcount, 2);
-    copy_a.sparse.buffer_binds = vkd3d_calloc(1, sizeof(*copy_a.sparse.buffer_binds));
-    copy_a.sparse.buffer_binds_size = 1;
-    copy_a.sparse.buffer_binds_count = 1;
-    copy_a.sparse.tracked = vkd3d_calloc(1, sizeof(*copy_a.sparse.tracked));
-    copy_a.sparse.tracked_size = 1;
-    copy_a.sparse.tracked_count = 1;
-    copy_a.sparse.tracked[0].resource = &res;
-    d3d12_command_queue_flush_bind_sparse(&copy_a);
-    assert(g_vk.bind_sparse_count == 1);
-    assert(g_vk.last_bind_sparse_queue == copy_a.sparse_vkd3d_queue->vk_queue);
-    assert(g_vk.last_bind_sparse_queue != dev.internal_sparse_queue->vk_queue);
-    assert(g_vk.last_bind_sparse_queue != direct.vkd3d_queue->vk_queue);
-
-    copy_b.sparse.buffer_binds = vkd3d_calloc(1, sizeof(*copy_b.sparse.buffer_binds));
-    copy_b.sparse.buffer_binds_size = 1;
-    copy_b.sparse.buffer_binds_count = 1;
-    copy_b.sparse.tracked = vkd3d_calloc(1, sizeof(*copy_b.sparse.tracked));
-    copy_b.sparse.tracked_size = 1;
-    copy_b.sparse.tracked_count = 1;
-    copy_b.sparse.tracked[0].resource = &res;
+    queue_dummy_sparse_bind(&copy_b, &res, 5);
     d3d12_command_queue_flush_bind_sparse(&copy_b);
+    assert(g_vk.submit_count == 0);
     assert(g_vk.bind_sparse_count == 2);
-    assert(g_vk.last_bind_sparse_queue == copy_b.sparse_vkd3d_queue->vk_queue);
-    assert(copy_b.sparse_vkd3d_queue->vk_queue != copy_a.sparse_vkd3d_queue->vk_queue);
-    assert(atomic_load(&res.refcount) == 0);
+    assert(g_vk.last_bind_wait_count == 3);
+    assert(mock_bind_has_wait(copy_b.vkd3d_queue->submission_timeline, 1));
+    assert(mock_bind_has_wait(SEM_USER_FENCE, 9));
+    assert(mock_bind_has_wait(SEM_SPARSE_INIT, 5));
+    assert(g_vk.last_bind_signal_val == 2);
+    assert(copy_b.last_submission_timeline_value == 2);
+    assert(copy_b.pushed_fence_waits_count == 1);
+    assert(copy_b.wait_fence_count == 0);
+    assert(copy_b.sparse.init_timeline_value == 0);
+    assert(copy_b.wait_semaphore_count == 1);
+    assert(copy_b.wait_semaphores[0].semaphore == copy_b.vkd3d_queue->submission_timeline);
+    assert(copy_b.wait_semaphores[0].value == 2);
+    assert(!d3d12_command_queue_signal_needs_flush_waiters(&copy_b, &normal_fence));
+    assert(copy_b.vkd3d_queue->wait_count == 2);
 
-    /* Case F: sparse_init_timeline == VK_NULL_HANDLE preserves waits cleanly. */
-    dev.sparse_init_timeline = VK_NULL_HANDLE;
+    /* Case D: Back-to-back flush_bind_sparse after bind #2 completes on GPU:
+     * completed (submission_timeline, 2) is eliminated -> waitSemaphoreCount == 0! */
+    g_vk.auto_complete_bind_sparse = true;
+    mock_set_sem(copy_b.vkd3d_queue->submission_timeline, 2);
+    queue_dummy_sparse_bind(&copy_b, &res, 0);
+    d3d12_command_queue_flush_bind_sparse(&copy_b);
+    assert(g_vk.submit_count == 0);
+    assert(g_vk.bind_sparse_count == 3);
+    assert(g_vk.last_bind_wait_count == 0);
+    assert(g_vk.last_bind_signal_val == 3);
+
+    /* Case E: Even when wait_semaphores contains only submission_timeline with
+     * value <= last_submission_timeline_value, a non-zero wait_fence_count MUST
+     * still force signal flush so signal-order callbacks reach fence_worker! */
+    copy_b.wait_fence_count = 1;
+    assert(d3d12_command_queue_signal_needs_flush_waiters(&copy_b, &normal_fence));
+    copy_b.wait_fence_count = 0;
+
+    /* Case F: Subsequent EXECUTE / DRAIN (VKD3D_WAIT_SEMAPHORES_EXTERNAL) gathers
+     * the preserved memory_transfers (42) and sparse_init_timeline (10) waits and
+     * drains wait_count to 0! */
+    d3d12_command_queue_flush_waiters(&copy_b, VKD3D_WAIT_SEMAPHORES_EXTERNAL);
+    assert(g_vk.submit_count == 1);
+    assert(g_vk.last_submit_wait_count == 2);
+    assert(copy_b.vkd3d_queue->wait_count == 0);
+    /* Post-EXECUTE with empty wait_semaphores: non-shared SIGNAL skips flush_waiters. */
+    assert(!d3d12_command_queue_signal_needs_flush_waiters(&copy_b, &normal_fence));
+
+    /* Case G: Heap-fallback path (>16 simultaneous incomplete waits) in flush_bind_sparse! */
+    g_vk.auto_complete_bind_sparse = false;
+    mock_set_sem(copy_a.vkd3d_queue->submission_timeline, 0);
+    for (i = 0; i < 20; i++)
+    {
+        VkSemaphore sem = 30 + i;
+        mock_set_sem(sem, 0);
+        memset(&user_wait, 0, sizeof(user_wait));
+        user_wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        user_wait.semaphore = sem;
+        user_wait.value = 100 + i;
+        user_wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        d3d12_command_queue_add_wait_semaphores(&copy_a, 1, &user_wait);
+    }
+    queue_dummy_sparse_bind(&copy_a, &res, 0);
+    d3d12_command_queue_flush_bind_sparse(&copy_a);
+    assert(g_vk.bind_sparse_count == 4);
+    assert(g_vk.last_bind_sparse_queue == copy_a.sparse_vkd3d_queue->vk_queue);
+    assert(g_vk.last_bind_sparse_queue != copy_b.sparse_vkd3d_queue->vk_queue);
+    assert(g_vk.last_bind_wait_count == 20);
+    for (i = 0; i < 20; i++)
+        assert(mock_bind_has_wait(30 + i, 100 + i));
+
+    /* Case H: vkd3d_queue_drain drains wait_semaphores safely under wait_mutex without leaking. */
     vkd3d_add_wait_to_all_queues(&dev, SEM_MEM_XFER, 50);
-    d3d12_command_queue_flush_waiters(&copy_b, VKD3D_WAIT_SEMAPHORES_SPARSE_INIT);
-    assert(g_vk.submit_count == 3);
-    assert(copy_b.vkd3d_queue->wait_count == 1);
-    assert(copy_b.vkd3d_queue->wait_semaphores[0].value == 50);
-
-    /* Case G: vkd3d_queue_drain drains wait_semaphores safely under wait_mutex without leaking. */
     vkd3d_queue_drain(copy_b.vkd3d_queue, &dev);
     assert(copy_b.vkd3d_queue->wait_count == 0);
     assert(copy_b.vkd3d_queue->wait_semaphores == NULL);
     assert(g_vk.wait_idle_count == 1);
 
+    assert(atomic_load(&res.refcount) == 1);
     destroy_cq(&copy_b);
     destroy_cq(&copy_a);
     destroy_cq(&direct);
@@ -880,13 +987,13 @@ static void test_selective_sparse_init_wait_and_bind_sparse(void)
     free_family(fam0);
 }
 
-/* Test 4: wait_mutex non-blocking guarantee while queue->mutex is held + concurrent stress (A3) */
+/* Test 4: wait_mutex non-blocking guarantee while queue->mutex is held + concurrent stress */
 struct stress_ctx
 {
     struct d3d12_device *dev;
     struct d3d12_command_queue *cq_a;
     struct d3d12_command_queue *cq_b;
-    _Atomic bool stop;
+    struct d3d12_resource *res;
 };
 
 static void *writer_thread(void *arg)
@@ -904,14 +1011,40 @@ static void *writer_thread(void *arg)
 
 static void *flusher_thread(void *arg)
 {
-    struct d3d12_command_queue *cq = arg;
-    int iter = 0;
+    struct stress_ctx *ctx = arg;
+    struct d3d12_command_queue *cq = ctx->cq_a;
+    int iter;
     for (iter = 0; iter < 4000; iter++)
     {
-        uint32_t flags = (iter & 3) == 0
-                ? VKD3D_WAIT_SEMAPHORES_EXTERNAL
-                : VKD3D_WAIT_SEMAPHORES_SPARSE_INIT;
-        d3d12_command_queue_flush_waiters(cq, flags);
+        if ((iter & 3) == 0)
+        {
+            d3d12_command_queue_flush_waiters(cq, VKD3D_WAIT_SEMAPHORES_EXTERNAL);
+        }
+        else
+        {
+            queue_dummy_sparse_bind(cq, ctx->res, (iter & 7) == 1 ? 10 : 0);
+            d3d12_command_queue_flush_bind_sparse(cq);
+        }
+    }
+    return NULL;
+}
+
+static void *flusher_thread_b(void *arg)
+{
+    struct stress_ctx *ctx = arg;
+    struct d3d12_command_queue *cq = ctx->cq_b;
+    int iter;
+    for (iter = 0; iter < 4000; iter++)
+    {
+        if ((iter & 3) == 0)
+        {
+            d3d12_command_queue_flush_waiters(cq, VKD3D_WAIT_SEMAPHORES_EXTERNAL);
+        }
+        else
+        {
+            queue_dummy_sparse_bind(cq, ctx->res, 0);
+            d3d12_command_queue_flush_bind_sparse(cq);
+        }
     }
     return NULL;
 }
@@ -921,6 +1054,7 @@ static void test_wait_mutex_nonblocking_and_stress(void)
     struct d3d12_device dev;
     struct vkd3d_queue_family_info *fam0, *fam1;
     struct d3d12_command_queue direct, copy_a, copy_b;
+    struct d3d12_resource res;
     struct stress_ctx ctx;
     pthread_t w1, w2, f1, f2;
 
@@ -939,10 +1073,11 @@ static void test_wait_mutex_nonblocking_and_stress(void)
     init_cq(&direct, &dev, fam0);
     init_cq(&copy_a, &dev, fam1);
     init_cq(&copy_b, &dev, fam1);
+    atomic_init(&res.refcount, 1);
 
-    /* Non-blocking proof: hold EVERY queue->mutex on the current thread and call
-     * vkd3d_add_wait_to_all_queues() from the SAME thread! With the old queue->mutex
-     * locking this would deadlock instantaneously; with wait_mutex it succeeds cleanly. */
+    /* Non-blocking proof: hold queue->mutex and sparse_vkd3d_queue->mutex on
+     * the current thread and call vkd3d_add_wait_to_all_queues() from the same
+     * thread; succeeds cleanly with wait_mutex. */
     vkd3d_queue_acquire(copy_a.vkd3d_queue);
     vkd3d_queue_acquire(copy_a.sparse_vkd3d_queue);
     vkd3d_add_wait_to_all_queues(&dev, 20, 100);
@@ -952,27 +1087,27 @@ static void test_wait_mutex_nonblocking_and_stress(void)
     assert(copy_a.vkd3d_queue->wait_count == 1);
     assert(copy_a.vkd3d_queue->wait_semaphores[0].value == 100);
 
-    /* Multi-thread concurrent stress under ASan/UBSan */
+    /* Multi-thread concurrent stress under ASan/UBSan/TSan */
     ctx.dev = &dev;
     ctx.cq_a = &copy_a;
     ctx.cq_b = &copy_b;
-    atomic_init(&ctx.stop, false);
+    ctx.res = &res;
 
     assert(pthread_create(&w1, NULL, writer_thread, &ctx) == 0);
     assert(pthread_create(&w2, NULL, writer_thread, &ctx) == 0);
-    assert(pthread_create(&f1, NULL, flusher_thread, &copy_a) == 0);
-    assert(pthread_create(&f2, NULL, flusher_thread, &copy_b) == 0);
+    assert(pthread_create(&f1, NULL, flusher_thread, &ctx) == 0);
+    assert(pthread_create(&f2, NULL, flusher_thread_b, &ctx) == 0);
 
     pthread_join(w1, NULL);
     pthread_join(w2, NULL);
     pthread_join(f1, NULL);
     pthread_join(f2, NULL);
 
-    /* Final drain must observe monotonic values with zero leaks */
     d3d12_command_queue_flush_waiters(&copy_a, VKD3D_WAIT_SEMAPHORES_EXTERNAL);
     d3d12_command_queue_flush_waiters(&copy_b, VKD3D_WAIT_SEMAPHORES_EXTERNAL);
     assert(copy_a.vkd3d_queue->wait_count == 0);
     assert(copy_b.vkd3d_queue->wait_count == 0);
+    assert(atomic_load(&res.refcount) == 1);
 
     destroy_cq(&copy_b);
     destroy_cq(&copy_a);
@@ -988,10 +1123,10 @@ int main(void)
 
     test_sparse_queue_allocation_shared_family();
     test_sparse_queue_allocation_edge_topologies();
-    test_selective_sparse_init_wait_and_bind_sparse();
+    test_direct_sparse_waits_and_signal_elision();
     test_wait_mutex_nonblocking_and_stress();
 
     pthread_mutex_destroy(&g_vk.lock);
-    printf("PASS: sparse queue allocation, selective external waits, and wait_mutex concurrency\n");
+    printf("PASS: sparse queue allocation, direct VkBindSparseInfo waits, signal elision, and wait_mutex concurrency\n");
     return 0;
 }
