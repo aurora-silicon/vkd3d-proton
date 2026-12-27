@@ -157,6 +157,33 @@ class ExplicitBarriers(unittest.TestCase):
         ])
         self.run_fixture("barrier_wall", code)
 
+    def test_trailing_exec_barrier(self):
+        header = (COMMAND_C.parent / "vkd3d_private.h").read_text()
+        types = "".join([
+            extract(header, r"^enum vkd3d_trailing_barrier_stage\n\{.*?^\};"),
+            extract(header, r"^#define VKD3D_TRAILING_BARRIER_ALL\b.*?VKD3D_TRAILING_BARRIER_GRAPHICS\)"),
+            extract(header, r"^#define VKD3D_TRAILING_BARRIER_MASK_COUNT\b[^\n]*"),
+        ])
+        code = "".join([
+            extract(self.command_text, r"^static uint8_t vkd3d_queue_supported_trailing_barrier_stages\(.*?^\}"),
+            extract(self.command_text, r"^static VkPipelineStageFlags2 vkd3d_trailing_barrier_vk_src_stages\(.*?^\}"),
+            extract(self.command_text, r"^static uint8_t vkd3d_trailing_barrier_stages_from_vk\(.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_mark_trailing_barrier\([^;]*?\n\{.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_mark_trailing_barrier_for_attachment\([^;]*?\n\{.*?^\}"),
+            extract(self.command_text, r"^static VkCommandBuffer d3d12_command_queue_select_trailing_barrier_cb\(.*?^\}"),
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / "trailing_types.h").write_text(types)
+            (out / "functions.h").write_text(code)
+            cc = shlex.split(os.environ.get("CC", "cc"))
+            flags = shlex.split(os.environ.get("CFLAGS", "-O1"))
+            source = TESTS / "barriers" / "trailing_exec_barrier.c"
+            subprocess.run([*cc, *flags, "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-UNDEBUG",
+                            "-I", directory, str(source), "-o", str(out / "trailing_exec_barrier")],
+                           check=True)
+            subprocess.run([str(out / "trailing_exec_barrier")], cwd=out, check=True)
+
     def run_fixture(self, name, code):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)

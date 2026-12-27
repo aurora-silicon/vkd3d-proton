@@ -416,6 +416,10 @@ static inline uint32_t vkd3d_atomic_uint32_decrement(uint32_t *ptr, enum vkd3d_m
     return --(*ptr);
 }
 
+#define MAX_BATCHED_IMAGE_BARRIERS 32
+#define MAX_BATCHED_BUFFER_BARRIERS 256
+#define MAX_BATCHED_MEMORY_BARRIERS 4
+
 struct recorded_barrier_call
 {
     VkCommandBuffer cmd;
@@ -423,7 +427,7 @@ struct recorded_barrier_call
     uint32_t mem_count;
     VkMemoryBarrier2 mem[8];
     uint32_t buf_count;
-    VkBufferMemoryBarrier2 buf[32];
+    VkBufferMemoryBarrier2 buf[MAX_BATCHED_BUFFER_BARRIERS];
     uint32_t img_count;
     VkImageMemoryBarrier2 img[32];
 };
@@ -596,10 +600,6 @@ struct d3d12_command_list
     } rendering_info;
 };
 
-#define MAX_BATCHED_IMAGE_BARRIERS 32
-#define MAX_BATCHED_BUFFER_BARRIERS 32
-#define MAX_BATCHED_MEMORY_BARRIERS 4
-
 struct d3d12_command_list_barrier_batch
 {
     VkImageMemoryBarrier2 vk_image_barriers[MAX_BATCHED_IMAGE_BARRIERS];
@@ -607,6 +607,8 @@ struct d3d12_command_list_barrier_batch
     VkMemoryBarrier2 vk_memory_barriers[MAX_BATCHED_MEMORY_BARRIERS];
     VkPipelineStageFlags2 cleared_uav_stages;
     VkPipelineStageFlags2 cleared_shader_stages;
+    VkPipelineStageFlags2 flushed_empty_dst_src_stages;
+    VkAccessFlags2 flushed_empty_dst_src_access;
     uint32_t image_barrier_count;
     uint32_t buffer_barrier_count;
     uint32_t memory_barrier_count;
@@ -1036,24 +1038,85 @@ static void test_buffer_barrier_batching_and_chaining(void)
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
     assert(batch.buffer_barrier_count == 0 && batch.memory_barrier_count == 2);
 
-    /* Overflow past 32 distinct buffer barriers falls back to global inside the SAME VkDependencyInfo. */
-    reset_recorded_calls();
-    d3d12_command_list_barrier_batch_init(&batch);
-    for (i = 0; i < MAX_BATCHED_BUFFER_BARRIERS; i++)
+    /* Overflow past MAX_BATCHED_BUFFER_BARRIERS distinct buffer barriers flushes
+     * the full chunk as VkBufferMemoryBarrier2 rather than promoting to a global
+     * VkMemoryBarrier2. */
     {
-        assert(d3d12_command_list_barrier_batch_add_buffer_transition(&cl, &batch, &committed_buf,
-                i * 64, 64,
+        struct d3d12_resource large_buf;
+
+        memset(&large_buf, 0, sizeof(large_buf));
+        large_buf.desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        large_buf.desc.Width = (MAX_BATCHED_BUFFER_BARRIERS + 16) * 64ULL;
+        large_buf.res.vk_buffer = 0xCC01;
+
+        reset_recorded_calls();
+        d3d12_command_list_barrier_batch_init(&batch);
+        for (i = 0; i < MAX_BATCHED_BUFFER_BARRIERS + 5; i++)
+        {
+            assert(d3d12_command_list_barrier_batch_add_buffer_transition(&cl, &batch, &large_buf,
+                    i * 64ULL, 64,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
+        }
+        d3d12_command_list_barrier_batch_end(&cl, &batch);
+        assert(g_call_count == 2);
+        assert(g_calls[0].buf_count == MAX_BATCHED_BUFFER_BARRIERS);
+        assert(g_calls[0].mem_count == 0);
+        assert(g_calls[0].buf[0].offset == 0 && g_calls[0].buf[0].size == 64);
+        assert(g_calls[0].buf[MAX_BATCHED_BUFFER_BARRIERS - 1].offset ==
+                (MAX_BATCHED_BUFFER_BARRIERS - 1) * 64ULL);
+        assert(g_calls[1].buf_count == 5);
+        assert(g_calls[1].mem_count == 0);
+        assert(g_calls[1].buf[0].offset == MAX_BATCHED_BUFFER_BARRIERS * 64ULL);
+        assert(g_calls[1].buf[4].offset == (MAX_BATCHED_BUFFER_BARRIERS + 4) * 64ULL);
+
+        /* An empty-dst barrier flushed before overflow must still chain into
+         * subsequent empty-src buffer and global barriers in the next chunk. */
+        reset_recorded_calls();
+        d3d12_command_list_barrier_batch_init(&batch);
+        assert(d3d12_command_list_barrier_batch_add_buffer_transition(&cl, &batch, &large_buf,
+                0, 64,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                0, 0));
+        d3d12_command_list_barrier_batch_add_global_transition(&cl, &batch,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                0, 0);
+        for (i = 1; i < MAX_BATCHED_BUFFER_BARRIERS; i++)
+        {
+            assert(d3d12_command_list_barrier_batch_add_buffer_transition(&cl, &batch, &large_buf,
+                    i * 64ULL, 64,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
+        }
+        /* Overflow into chunk 2 with a regular buffer barrier, then verify subsequent
+         * empty-src buffer and global barriers in chunk 2 chain from chunk 1's empty-dst sources. */
+        assert(d3d12_command_list_barrier_batch_add_buffer_transition(&cl, &batch, &large_buf,
+                MAX_BATCHED_BUFFER_BARRIERS * 64ULL, 64,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
+        assert(d3d12_command_list_barrier_batch_add_buffer_transition(&cl, &batch, &large_buf,
+                0, 64,
+                0, 0,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
+        d3d12_command_list_barrier_batch_add_global_transition(&cl, &batch,
+                0, 0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+        d3d12_command_list_barrier_batch_end(&cl, &batch);
+        assert(g_call_count == 2);
+        assert(g_calls[0].buf_count == MAX_BATCHED_BUFFER_BARRIERS);
+        assert(g_calls[0].mem_count == 1);
+        assert(g_calls[1].buf_count == 2);
+        assert(g_calls[1].buf[1].offset == 0 && g_calls[1].buf[1].size == 64);
+        assert(g_calls[1].buf[1].srcStageMask ==
+                (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+        assert(g_calls[1].buf[1].srcAccessMask ==
+                (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT));
+        assert(g_calls[1].mem_count == 1);
+        assert(g_calls[1].mem[0].srcStageMask ==
+                (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+        assert(g_calls[1].mem[0].srcAccessMask ==
+                (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT));
     }
-    assert(!d3d12_command_list_barrier_batch_add_buffer_transition(&cl, &batch, &committed_buf,
-            MAX_BATCHED_BUFFER_BARRIERS * 64, 64,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
-    d3d12_command_list_barrier_batch_end(&cl, &batch);
-    assert(g_call_count == 1);
-    assert(g_calls[0].buf_count == MAX_BATCHED_BUFFER_BARRIERS);
-    assert(g_calls[0].mem_count == 1);
 }
 
 static void test_shader_read_barrier_scopes(void)

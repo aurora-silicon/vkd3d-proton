@@ -3557,6 +3557,17 @@ struct cp_reflection_record
     struct d3d12_resource *a[6], *half, *constants, *inputs[4];
 };
 
+enum vkd3d_trailing_barrier_stage
+{
+    VKD3D_TRAILING_BARRIER_TRANSFER = 1u << 0,
+    VKD3D_TRAILING_BARRIER_COMPUTE  = 1u << 1,
+    VKD3D_TRAILING_BARRIER_GRAPHICS = 1u << 2,
+};
+
+#define VKD3D_TRAILING_BARRIER_ALL \
+    (VKD3D_TRAILING_BARRIER_TRANSFER | VKD3D_TRAILING_BARRIER_COMPUTE | VKD3D_TRAILING_BARRIER_GRAPHICS)
+#define VKD3D_TRAILING_BARRIER_MASK_COUNT 8u
+
 struct d3d12_command_list_sequence
 {
     struct cp_reflection_record reflections;
@@ -3574,6 +3585,9 @@ struct d3d12_command_list_sequence
     bool observes_indirect_argument_barrier;
     bool has_post_indirect_barrier_work;
     bool wrote_host_readable;
+    bool wrote_bindless_writable;
+    bool has_graphics_exec_barrier;
+    uint8_t trailing_barrier_stages;
     VkPipelineStageFlags2 uav_active_stages;
     VkPipelineStageFlags2 shader_active_stages;
     VkPipelineStageFlags2 uav_active_rtas_build_stages;
@@ -3998,6 +4012,7 @@ struct vkd3d_queue
     VkCommandPool barrier_pool;
     VkCommandBuffer barrier_command_buffer;
     VkCommandBuffer host_barrier_command_buffer;
+    VkCommandBuffer stage_barrier_command_buffers[2][2][VKD3D_TRAILING_BARRIER_MASK_COUNT];
     VkSemaphore submission_timeline;
     uint64_t submission_timeline_count;
 
