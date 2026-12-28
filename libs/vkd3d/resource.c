@@ -4969,6 +4969,7 @@ HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
             return E_FAIL;
         }
 
+        object->res.sparse = true;
         vkd3d_va_map_insert(&device->memory_allocator.va_map, &object->res);
     }
 

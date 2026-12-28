@@ -10694,6 +10694,25 @@ static bool cp_reflection_separate(const struct d3d12_resource *x, const struct 
             cp_reflection_range(x->mem.offset, x->mem.resource.size, y->mem.offset, y->mem.resource.size));
 }
 
+/* A heap without a global buffer has no VA to compare. Such a heap owns its
+ * whole VkDeviceMemory, so only a reserved buffer can still address it. Find
+ * the buffer behind the VA instead, and require that it is bound to other
+ * memory. Tile mappings may be queued after this check, so refuse every
+ * reserved buffer whether or not it is mapped to this heap. This does not
+ * rely on when the global buffer becomes visible: the VA map gains it before
+ * global_buffer_ready is set, and an unknown VA is refused. */
+static bool cp_reflection_other_memory(const struct d3d12_resource *x, uint64_t va, uint64_t bytes)
+{
+    const struct vkd3d_unique_resource *r;
+
+    /* Another heap can import the same memory. */
+    if (x->heap_flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER))
+        return false;
+    r = vkd3d_va_map_deref(&x->device->memory_allocator.va_map, va);
+    return r && !r->sparse && r != &x->heap->allocation.resource &&
+           va >= r->va && bytes <= r->size && va - r->va <= r->size - bytes;
+}
+
 static bool cp_reflection_buffer(const struct d3d12_resource *x, uint64_t va, uint64_t bytes)
 {
     uint64_t base, offset;
@@ -10705,11 +10724,12 @@ static bool cp_reflection_buffer(const struct d3d12_resource *x, uint64_t va, ui
     if (!x->heap || (x->heap_flags & D3D12_HEAP_FLAG_DENY_BUFFERS))
         return true;
     /* Placed textures do not populate mem.resource.va because explicit heap
-     * global buffers may be created lazily. Synchronize with lazy creation,
+     * global buffers may be created lazily. Synchronize with lazy creation and
      * derive the texture's VA from the heap's global buffer VA and relative
-     * offset, and fail closed when no global buffer VA is available. */
+     * offset. Until that buffer exists, prove that the VA is backed by other
+     * memory. */
     if (!vkd3d_atomic_uint32_load_explicit(&x->heap->global_buffer_ready, vkd3d_memory_order_acquire))
-        return false;
+        return cp_reflection_other_memory(x, va, bytes);
     base = x->heap->allocation.resource.va;
     if (!base || x->mem.offset < x->heap->allocation.offset)
         return false;

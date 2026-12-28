@@ -9,7 +9,9 @@
 #define VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE 8
 #define VKD3D_DESCRIPTOR_FLAG_NON_NULL 16
 #define VKD3D_RESOURCE_LINEAR_STAGING_COPY 1
+#define D3D12_HEAP_FLAG_SHARED 1
 #define D3D12_HEAP_FLAG_DENY_BUFFERS 4
+#define D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER 32
 #define VKD3D_MIN_VIEW_DESCRIPTOR_COUNT 512
 #define VKD3D_VIEW_TYPE_IMAGE 2
 struct d3d12_descriptor_heap
@@ -19,12 +21,33 @@ struct d3d12_descriptor_heap
         unsigned NumDescriptors;
     } desc;
 };
-struct allocation
+struct vkd3d_unique_resource
+{
+    uint64_t size, va;
+    bool sparse;
+};
+struct vkd3d_va_map
+{
+    const struct vkd3d_unique_resource *entries[8];
+    unsigned count;
+};
+struct d3d12_device
 {
     struct
     {
-        uint64_t size, va;
-    } resource;
+        struct vkd3d_va_map va_map;
+    } memory_allocator;
+};
+static const struct vkd3d_unique_resource *vkd3d_va_map_deref(struct vkd3d_va_map *map, uint64_t va)
+{
+    for (unsigned i = 0; i < map->count; i++)
+        if (va >= map->entries[i]->va && va - map->entries[i]->va < map->entries[i]->size)
+            return map->entries[i];
+    return NULL;
+}
+struct allocation
+{
+    struct vkd3d_unique_resource resource;
     struct
     {
         uint64_t vk_memory;
@@ -34,6 +57,7 @@ struct allocation
 struct d3d12_resource
 {
     uint32_t buffer_binding_pending;
+    struct d3d12_device *device;
     struct allocation mem;
     unsigned flags, heap_flags, buffer;
     struct
@@ -193,13 +217,71 @@ static void check_original_order(struct d3d12_command_list *list)
     }
 }
 
+/* A placed texture in a heap whose global buffer does not exist yet. */
+static void test_unbuffered_heap(void)
+{
+    struct vkd3d_unique_resource committed = {.va = 0x500000, .size = 0x10000};
+    struct vkd3d_unique_resource reserved = {.va = 0x800000, .size = 0x10000, .sparse = true};
+    struct d3d12_device device = {.memory_allocator.va_map = {{&committed, &reserved}, 2}};
+    struct vkd3d_va_map *map = &device.memory_allocator.va_map;
+    struct heap heap = {0};
+    struct d3d12_resource tex = {
+        .device = &device,
+        .heap = &heap,
+        .mem = {.resource.size = 0x1000, .device_allocation.vk_memory = 1, .offset = 0x2000},
+    };
+
+    /* A buffer in other memory is separate, over its exact extent only. */
+    assert(cp_reflection_buffer(&tex, 0x500000, 64));
+    assert(cp_reflection_buffer(&tex, 0x500000, 0x10000));
+    assert(cp_reflection_buffer(&tex, 0x50ffc0, 64));
+    assert(!cp_reflection_buffer(&tex, 0x500000, 0x10001));
+    assert(!cp_reflection_buffer(&tex, 0x50ffc0, 65));
+    assert(!cp_reflection_buffer(&tex, 0x50ffc0, UINT64_MAX));
+
+    /* A VA no live buffer owns is unknown memory. */
+    assert(!cp_reflection_buffer(&tex, 0x4fffff, 1));
+    assert(!cp_reflection_buffer(&tex, 0x510000, 64));
+
+    /* A reserved buffer can be mapped to this heap, even after the check. */
+    assert(!cp_reflection_buffer(&tex, 0x800000, 64));
+    assert(!cp_reflection_buffer(&tex, 0x80ffc0, 64));
+
+    /* Shared and imported heaps can have another owner. */
+    tex.heap_flags = D3D12_HEAP_FLAG_SHARED;
+    assert(!cp_reflection_buffer(&tex, 0x500000, 64));
+    tex.heap_flags = D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER;
+    assert(!cp_reflection_buffer(&tex, 0x500000, 64));
+    tex.heap_flags = 0;
+
+    /* Buffer creation in progress: the VA is mapped before the ready flag is
+     * visible. Even a range outside the texture stays refused. */
+    heap.allocation.resource.va = 0x100000;
+    heap.allocation.resource.size = 0x100000;
+    map->entries[map->count++] = &heap.allocation.resource;
+    assert(!cp_reflection_buffer(&tex, 0x102000, 64));
+    assert(!cp_reflection_buffer(&tex, 0x110000, 64));
+    assert(cp_reflection_buffer(&tex, 0x500000, 64));
+
+    /* Once the buffer exists, compare inside the heap as before. */
+    heap.global_buffer_ready = 1;
+    assert(!cp_reflection_buffer(&tex, 0x102000, 64));
+    assert(!cp_reflection_buffer(&tex, 0x101ff0, 32));
+    assert(!cp_reflection_buffer(&tex, 0x102fff, 1));
+    assert(cp_reflection_buffer(&tex, 0x110000, 64));
+    assert(cp_reflection_buffer(&tex, 0x500000, 64));
+}
+
 static void test_placed_texture_va(void)
 {
+    struct d3d12_device device = {0};
     struct heap lazy = {0};
     struct heap mixed = {0};
     struct heap suballoc = {0};
     struct d3d12_resource tex = {0};
     struct d3d12_resource buf = {0};
+
+    tex.device = &device;
 
     /* Regular placed texture: mem.resource.va is 0 after lazy global-buffer slicing. */
     tex.mem.device_allocation.vk_memory = 1;
@@ -216,7 +298,8 @@ static void test_placed_texture_va(void)
     assert(cp_reflection_buffer(&tex, 0x2000, 64));
     tex.heap_flags = 0;
 
-    /* Lazy mixed heap without a materialized global buffer must fail closed. */
+    /* Lazy mixed heap without a materialized global buffer must fail closed
+     * unless the VA is known to belong to another buffer. */
     assert(!cp_reflection_buffer(&tex, 0x900000, 64));
     lazy.allocation.resource.va = 0x100000;
     assert(!cp_reflection_buffer(&tex, 0x900000, 64));
@@ -295,7 +378,10 @@ int main(void)
     struct heap mixed = {0};
     mixed.allocation.resource.va = 64;
     mixed.global_buffer_ready = 1;
+    struct vkd3d_unique_resource buffers = {.size = 1 << 20};
+    struct d3d12_device device = {.memory_allocator.va_map = {{&buffers}, 1}};
     test_placed_texture_va();
+    test_unbuffered_heap();
     h->heap = l.cmd.view_versions.heap = &heap;
     l.descriptor_heap.buffers.resource.heap = &heap;
     l.cbv_srv_uav_descriptors_view = m;
@@ -304,6 +390,7 @@ int main(void)
     l.cmd.view_versions.src = 128;
     for (i = 0; i < 13; i++)
     {
+        r[i].device = &device;
         r[i].mem.device_allocation.vk_memory = 1;
         r[i].mem.resource.size = 1024;
         r[i].mem.offset = i * 1024;
@@ -363,8 +450,20 @@ int main(void)
     VETO(r[4].flags = 1, r[4].flags = 0);
     r[4].heap = &mixed;
     VETO(l.cmd.view_versions.src = mixed.allocation.resource.va + r[4].mem.offset, l.cmd.view_versions.src = 128);
-    VETO(mixed.global_buffer_ready = 0, mixed.global_buffer_ready = 1);
     VETO(mixed.allocation.resource.va = 0, mixed.allocation.resource.va = 64);
+
+    /* Without a heap buffer, every buffer read must come from other memory. */
+    mixed.global_buffer_ready = 0;
+    assert(cp_reflection_prove(&l));
+    b[1].commandBuffer = 2;
+    b[2].commandBuffer = 3;
+    cp_reflection_submit(&l, b, cost);
+    assert(b[1].commandBuffer == 3 && b[2].commandBuffer == 2);
+    VETO(buffers.sparse = true, buffers.sparse = false);
+    VETO(device.memory_allocator.va_map.count = 0, device.memory_allocator.va_map.count = 1);
+    VETO(r[4].heap_flags = D3D12_HEAP_FLAG_SHARED, r[4].heap_flags = 0);
+    VETO(m[384 + 100].info.buffer.va = 2 << 20, m[384 + 100].info.buffer.va = 65536);
+    mixed.global_buffer_ready = 1;
 
     /* A valid resource proof still needs four unmodified submit entries. */
     l.cmd.iterations[2].fallback = 1;
