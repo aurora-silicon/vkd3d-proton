@@ -1703,9 +1703,11 @@ static unsigned int get_present_format_bit_depth(VkFormat format)
     }
 }
 
-/* Presentation blits or draws into the swapchain image, so if there is no exact match,
- * any format with the same bit depth works regardless of channel order.
- * Mesa on X11 at 30-bit color depth exposes only A2R10G10B10 while DXGI R10G10B10A2 maps to A2B10G10R10. */
+/* Presentation blits or draws into the swapchain image, so any format with the
+ * same bit depth works regardless of channel order. Honor the WSI surface
+ * format priority order among equal-bit-depth formats so compositor scanout
+ * tranches (e.g. A2R10G10B10 on display hardware without A2B10G10R10 scanout,
+ * or Mesa on X11 at 30-bit depth) are selected ahead of sampling-only formats. */
 static bool dxgi_vk_swap_chain_find_surface_format(struct dxgi_vk_swap_chain *chain, VkFormat vk_format,
         VkColorSpaceKHR color_space, VkSurfaceFormatKHR *format)
 {
@@ -1720,18 +1722,9 @@ static bool dxgi_vk_swap_chain_find_surface_format(struct dxgi_vk_swap_chain *ch
     for (i = 0; i < chain->properties.format_count && !ret; i++)
     {
         surface_format = &chain->properties.formats[i];
-        if (surface_format->colorSpace == color_space && surface_format->format == vk_format)
-        {
-            *format = *surface_format;
-            ret = true;
-        }
-    }
-
-    for (i = 0; i < chain->properties.format_count && !ret; i++)
-    {
-        surface_format = &chain->properties.formats[i];
-        if (surface_format->colorSpace == color_space && bit_depth &&
-            get_present_format_bit_depth(surface_format->format) == bit_depth)
+        if (surface_format->colorSpace == color_space &&
+            (surface_format->format == vk_format ||
+             (bit_depth && get_present_format_bit_depth(surface_format->format) == bit_depth)))
         {
             *format = *surface_format;
             ret = true;
