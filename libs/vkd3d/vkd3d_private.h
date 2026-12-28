@@ -3258,7 +3258,7 @@ struct vkd3d_subresource_tracking
     VkImageSubresourceLayers subresource;
 };
 
-#define VKD3D_TRACKED_BUFFER_COPY_COUNT 4
+#define VKD3D_TRACKED_BUFFER_COPY_COUNT 128
 struct d3d12_tracked_buffer_copy
 {
     /* Need to track on VkBuffer level to handle aliasing. For ID3D12Heap, all resources share one VkBuffer. */
