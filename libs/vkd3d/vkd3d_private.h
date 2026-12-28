@@ -3576,6 +3576,19 @@ enum vkd3d_trailing_barrier_stage
 #define VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL \
         (VKD3D_BARRIER_CHAIN_SCOPE_BUFFER | VKD3D_BARRIER_CHAIN_SCOPE_IMAGE)
 #define VKD3D_MAX_BARRIER_CHAIN_TARGETS 64
+#define VKD3D_MAX_PENDING_TILER_SYNC_IMAGES 16
+
+struct d3d12_pending_tiler_sync_image
+{
+    VkImage vk_image;
+    VkDeviceMemory vk_memory;
+    VkDeviceSize mem_offset;
+    VkDeviceSize mem_size;
+    VkPipelineStageFlags2 stages;
+    VkImageAspectFlags aspects;
+    bool single_subresource;
+    bool is_placed;
+};
 
 struct d3d12_barrier_chain_target
 {
@@ -3613,27 +3626,31 @@ struct d3d12_command_list_sequence
     VkPipelineStageFlags2 uav_active_rtas_build_stages;
     VkPipelineStageFlags2 rtas_trace_active_stages;
     VkPipelineStageFlags2 pending_uav_dst_stages;
+    VkPipelineStageFlags2 pending_uav_dst_unemitted_stages;
     VkAccessFlags2 pending_uav_src_access;
     VkAccessFlags2 pending_uav_dst_access;
     VkAccessFlags2 pending_uav_dst_rtas_src_access;
     VkAccessFlags2 pending_uav_dst_rtas_access;
     VkPipelineStageFlags2 pending_rtas_war_src_stages;
-    VkPipelineStageFlags2 pending_tiler_sync_stages;
-    VkAccessFlags2 pending_tiler_sync_src_access;
-    VkAccessFlags2 pending_tiler_sync_dst_access;
+    struct d3d12_pending_tiler_sync_image pending_tiler_sync_images[VKD3D_MAX_PENDING_TILER_SYNC_IMAGES];
+    uint32_t pending_tiler_sync_image_count;
+    VkPipelineStageFlags2 pending_tiler_sync_global_stages;
     struct d3d12_barrier_chain_target barrier_chains[VKD3D_MAX_BARRIER_CHAIN_TARGETS];
     VkPipelineStageFlags2 barrier_chain_overflow_stages[2];
     VkPipelineStageFlags2 barrier_chain_overflow_uav_stages[2];
     uint32_t barrier_chain_count;
     bool uav_active_rtas_read;
     bool omitted_dgc_preprocess;
+    bool omitted_indirect_compute_patch;
     bool omitted_rt_pipeline_stage;
     bool omitted_rtas_stage;
     bool omitted_stream_output_stage;
     bool synced_deferred_dgc_preprocess;
+    bool synced_deferred_indirect_compute_patch;
     bool synced_deferred_rt_pipeline;
     bool synced_deferred_rtas;
     bool synced_deferred_stream_output;
+    bool executed_indirect_compute_patch;
     bool executed_rt_pipeline;
     bool executed_rtas;
     bool executed_stream_output;
@@ -6308,10 +6325,12 @@ struct d3d12_device
 #endif
     uint64_t shader_interface_key;
     uint32_t device_has_dgc_templates;
+    uint32_t device_uses_indirect_compute_patch;
     uint32_t device_has_rt_pipelines;
     uint32_t device_has_rtas;
     uint32_t device_has_stream_output;
     uint32_t live_omitted_dgc_preprocess_cls;
+    uint32_t live_omitted_indirect_compute_patch_cls;
     uint32_t live_omitted_rt_pipeline_cls;
     uint32_t live_omitted_rtas_cls;
     uint32_t live_omitted_stream_output_cls;
