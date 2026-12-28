@@ -405,6 +405,8 @@ struct d3d12_command_list
         } suspend_resume;
         bool omitted_dgc_preprocess;
         bool synced_deferred_dgc_preprocess;
+        bool synced_deferred_indirect_compute_patch;
+        bool executed_indirect_compute_patch;
     } cmd;
     struct
     {
@@ -480,6 +482,13 @@ static void d3d12_command_list_sync_deferred_dgc_preprocess_cmd(struct d3d12_com
 {
     (void)cmd_buffer;
     list->cmd.synced_deferred_dgc_preprocess = true;
+}
+
+static void d3d12_command_list_sync_deferred_indirect_compute_patch_cmd(struct d3d12_command_list *list,
+        VkCommandBuffer cmd_buffer)
+{
+    (void)cmd_buffer;
+    list->cmd.synced_deferred_indirect_compute_patch = true;
 }
 
 static void d3d12_command_list_invalidate_current_pipeline(struct d3d12_command_list *list, bool meta_shader)
