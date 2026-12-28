@@ -395,6 +395,7 @@ enum
     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT = 1ULL << 10,
     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT = 1ULL << 11,
     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT = 1ULL << 12,
+    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT = 1ULL << 13,
     VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT = 1ULL << 15,
     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT = 1ULL << 16,
     VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT = 1ULL << 18,
@@ -658,6 +659,20 @@ struct d3d12_device
     } device_info;
 };
 
+#define VKD3D_BARRIER_CHAIN_SCOPE_BUFFER (1u << 0)
+#define VKD3D_BARRIER_CHAIN_SCOPE_IMAGE  (1u << 1)
+#define VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL \
+        (VKD3D_BARRIER_CHAIN_SCOPE_BUFFER | VKD3D_BARRIER_CHAIN_SCOPE_IMAGE)
+#define VKD3D_MAX_BARRIER_CHAIN_TARGETS 64
+
+struct d3d12_barrier_chain_target
+{
+    VkPipelineStageFlags2 dst_stages;
+    uint64_t handle;
+    uint8_t scope_mask;
+    bool uav_compatible;
+};
+
 struct d3d12_command_list
 {
     struct d3d12_device *device;
@@ -670,13 +685,19 @@ struct d3d12_command_list
         VkCommandBuffer vk_command_buffer;
         VkPipelineStageFlags2 uav_active_stages;
         VkPipelineStageFlags2 srv_active_stages;
+        VkPipelineStageFlags2 srv_compute_chained_stages;
         VkPipelineStageFlags2 shader_active_stages;
+        VkPipelineStageFlags2 shader_compute_chained_stages;
         VkPipelineStageFlags2 uav_active_rtas_build_stages;
         VkPipelineStageFlags2 rtas_trace_active_stages;
         bool uav_active_rtas_read;
         VkPipelineStageFlags2 deferred_uav_dst_stages;
         VkAccessFlags2 deferred_uav_dst_access;
         VkPipelineStageFlags2 flushed_uav_dst_stages;
+        struct d3d12_barrier_chain_target barrier_chains[VKD3D_MAX_BARRIER_CHAIN_TARGETS];
+        VkPipelineStageFlags2 barrier_chain_overflow_stages[2];
+        VkPipelineStageFlags2 barrier_chain_overflow_uav_stages[2];
+        uint32_t barrier_chain_count;
         struct d3d12_command_list_clear_uav_tracking clear_uav;
     } cmd;
     struct
@@ -1268,6 +1289,7 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
     dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, false, false, false, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
@@ -1282,6 +1304,7 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
     dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, false, false, false, false, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_IMAGE, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == all_shader_stages);
 
@@ -1292,6 +1315,7 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
     dst_a = VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, false, false, false, false, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_IMAGE, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == (VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
 
@@ -1302,6 +1326,7 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
     dst_a = VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, false, false, true, VKD3D_BARRIER_SRC_OTHER,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == (all_shader_stages | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT));
 
@@ -1312,6 +1337,7 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
     dst_a = VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, false, false, true, VKD3D_BARRIER_SRC_OTHER,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == all_shader_stages);
 
@@ -1328,6 +1354,7 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
     dst_a = VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, false, false, false, false, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == all_shader_stages);
 
@@ -1342,6 +1369,7 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
     dst_a = VK_ACCESS_2_SHADER_WRITE_BIT;
     d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, false, false, false, false, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
             &src_s, &src_a, &dst_s, &dst_a);
     assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
@@ -1367,7 +1395,9 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
     dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, false, false, false, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
             &src_s, &src_a, &dst_s, &dst_a));
+    /* Inactive PRE_RAST is stripped while active FRAGMENT + COMPUTE are both preserved. */
     assert(src_s == (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
 
     /* 5. VS NO_UAV_ACCESS, PS with RayQuery is tracked in rtas_trace_stages / srv_access_stages
@@ -1502,6 +1532,7 @@ static void test_clear_uav_render_pass_compute_chain(void)
     assert(!had_clear_command);
     assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             had_clear_command, true, true, true, true, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
@@ -1820,6 +1851,7 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     dst_a = VK_ACCESS_2_SHADER_READ_BIT;
     assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, true, false, true, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
@@ -1831,6 +1863,7 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, true, false, true, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     assert(src_a == 0);
@@ -1848,6 +1881,7 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, true, false, true, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
     assert(src_a == 0);
@@ -1859,15 +1893,46 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
      * narrows BOTH src and dst to COMPUTE! */
     d3d12_command_list_clear_active_read_stages_for_barrier(&list, src_s, dst_s);
     assert(list.cmd.srv_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.srv_compute_chained_stages == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
     src_s = all_shader_stages;
     src_a = VK_ACCESS_2_SHADER_READ_BIT;
     dst_s = all_shader_stages;
     dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, true, false, true, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+    /* 1d-2. Soundness: after FRAG was drained ONLY into COMPUTE (strict-subset dst = COMPUTE),
+     * a later PRE_RAST-only draw followed by a non-COMPUTE barrier (PRE_RAST | FRAG -> COPY)
+     * MUST NOT drop FRAG (cannot chain through COMPUTE), whereas a full all-shader barrier
+     * draining COMPUTE clears srv_compute_chained_stages so PRE_RAST | FRAG -> COPY narrows to PRE_RAST. */
+    list.cmd.srv_active_stages |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+    src_s = gfx_stages;
+    src_a = VK_ACCESS_2_SHADER_READ_BIT;
+    dst_s = VK_PIPELINE_STAGE_2_COPY_BIT;
+    dst_a = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, false, false, false, false, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_IMAGE, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == gfx_stages);
+
+    d3d12_command_list_clear_active_read_stages_for_barrier(&list,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, all_shader_stages);
+    assert(list.cmd.srv_compute_chained_stages == 0);
+    src_s = gfx_stages;
+    src_a = VK_ACCESS_2_SHADER_READ_BIT;
+    dst_s = VK_PIPELINE_STAGE_2_COPY_BIT;
+    dst_a = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, false, false, false, false, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_IMAGE, 0,
+            &src_s, &src_a, &dst_s, &dst_a);
+    assert(src_s == VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT);
+    list.cmd.srv_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
     /* 1e. Image barrier (allow_war_dst_chain == false) MUST NOT WAR-dst-chain when FRAG stays in src! */
     d3d12_command_list_mark_graphics_pso_active_stages(&list, &pso);
@@ -1877,6 +1942,7 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, false, false, false, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_IMAGE, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
     assert(dst_s == all_shader_stages);
@@ -1889,6 +1955,7 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, true, false, true, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
     assert(dst_s == all_shader_stages);
@@ -1901,6 +1968,7 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     dst_a = 0;
     assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, true, true, true, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(dst_s == (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR));
 
@@ -1914,6 +1982,7 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     dst_a = VK_ACCESS_2_SHADER_WRITE_BIT;
     assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, true, true, true, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
             VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR));
@@ -1945,6 +2014,34 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     dst_a = VK_ACCESS_2_SHADER_WRITE_BIT;
     d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
             false, true, true, false, true, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
+            &src_s, &src_a, &dst_s, &dst_a);
+    assert(src_s == VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT);
+
+    /* Buffer SRV -> UAV with compute idle still strips idle COMPUTE from src AND defers non-compute dst! */
+    list.cmd.deferred_uav_dst_stages = 0;
+    src_s = all_shader_stages;
+    src_a = VK_ACCESS_2_SHADER_READ_BIT;
+    dst_s = all_shader_stages;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, true, false, true, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT);
+    assert(src_a == 0);
+    assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.deferred_uav_dst_stages == gfx_stages);
+
+    /* With compute also active alongside depth-only VS, both PRE_RAST and COMPUTE survive (still no FRAGMENT). */
+    d3d12_command_list_mark_uav_active_stages(&list, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    src_s = all_shader_stages;
+    src_a = VK_ACCESS_2_SHADER_READ_BIT;
+    dst_s = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    dst_a = VK_ACCESS_2_SHADER_WRITE_BIT;
+    d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, true, false, true, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a);
     assert(src_s == (VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
 
@@ -1972,12 +2069,152 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     assert(list.cmd.srv_active_stages == 0);
 }
 
+static void test_general_stage_narrowing(void)
+{
+    struct d3d12_command_list_barrier_batch batch;
+    struct d3d12_command_list list;
+    const VkPipelineStageFlags2 all_shader_stages =
+            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    VkPipelineStageFlags2 src_s, dst_s;
+    VkAccessFlags2 src_a, dst_a;
+
+    memset(&list, 0, sizeof(list));
+    list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+
+    /* 1. Mixed CO + ALL_SHADING source with only COMPUTE UAV active strips inactive
+     * PRE_RAST | FRAG while preserving COLOR_ATTACHMENT_OUTPUT and COMPUTE. */
+    memset(&batch, 0, sizeof(batch));
+    list.cmd.uav_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    list.cmd.srv_active_stages = all_shader_stages;
+    list.cmd.shader_active_stages = all_shader_stages;
+    src_s = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | all_shader_stages;
+    src_a = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    dst_s = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT;
+    assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, false, false, false, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+    assert(src_a == (VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT));
+
+    /* 2. Mixed COPY | DRAW_INDIRECT | ALL_SHADING with only COMPUTE UAV active strips
+     * inactive graphics shader stages while preserving COPY and DRAW_INDIRECT. */
+    src_s = VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | all_shader_stages;
+    src_a = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    dst_s = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+    dst_a = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT;
+    assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, false, false, false, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+
+    /* 3. Graphics-only active (COMPUTE idle) strips COMPUTE_SHADER_BIT from ALL_SHADING -> CO,
+     * eliminating false C->R serialization when only graphics ran. */
+    list.cmd.uav_active_stages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    list.cmd.srv_active_stages = VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    list.cmd.shader_active_stages = VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    src_s = all_shader_stages;
+    src_a = VK_ACCESS_2_SHADER_WRITE_BIT;
+    dst_s = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dst_a = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, false, false, false, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+
+    /* Non-UAV-only read wait with graphics active preserves PRE_RAST | FRAG but strips idle COMPUTE. */
+    src_s = all_shader_stages;
+    src_a = 0;
+    dst_s = VK_PIPELINE_STAGE_2_COPY_BIT;
+    dst_a = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, false, false, false, VKD3D_BARRIER_SRC_OTHER,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == (VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT));
+
+    /* 4. Negative: active_stages == 0 with mixed CO | ALL_SHADING does NOT strip all shader
+     * stages (preserves chain safety and SHADER_WRITE validity). */
+    list.cmd.uav_active_stages = 0;
+    list.cmd.srv_active_stages = 0;
+    list.cmd.shader_active_stages = 0;
+    src_s = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | all_shader_stages;
+    src_a = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    dst_s = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT;
+    assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, false, false, false, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | all_shader_stages));
+
+    /* 5. Negative: ALL_COMMANDS / ALL_GRAPHICS meta-stage masks are never stripped. */
+    list.cmd.uav_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    list.cmd.srv_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    list.cmd.shader_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    src_s = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | all_shader_stages;
+    src_a = VK_ACCESS_2_SHADER_WRITE_BIT;
+    assert(!d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, false, false, false, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | all_shader_stages));
+
+    /* 6. AS_BUILD stripped + AS_WRITE cleared when AS_BUILD is inactive and AS_COPY is absent,
+     * but AS_BUILD and AS_WRITE are preserved when AS_COPY is present. */
+    src_s = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | all_shader_stages;
+    src_a = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT;
+    dst_s = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT;
+    d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, false, false, true, false, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
+            &src_s, &src_a, &dst_s, &dst_a);
+    assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(src_a == VK_ACCESS_2_SHADER_WRITE_BIT);
+
+    src_s = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR | all_shader_stages;
+    src_a = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT;
+    d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, false, false, true, false, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
+            &src_s, &src_a, &dst_s, &dst_a);
+    assert(src_s == (VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+    assert(src_a == (VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT));
+
+    /* 7. Enhanced Barrier COMMON (MEMORY_WRITE) preserves MEMORY_WRITE even when narrowed to CS. */
+    src_s = all_shader_stages;
+    src_a = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    dst_s = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    dst_a = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, false, false, false, false, VKD3D_BARRIER_SRC_OTHER,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a);
+    assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(src_a & VK_ACCESS_2_MEMORY_WRITE_BIT);
+}
+
 int main(void)
 {
     test_spirv_pure_graphics_no_uav_writes();
     test_spirv_uav_writes_fail_closed();
     test_pso_uav_access_stages_and_compute_burst();
     test_srv_uav_narrowing_rayquery_and_war_chaining();
+    test_general_stage_narrowing();
     test_clear_uav_render_pass_compute_chain();
     test_stage_scoped_transfer_hazards();
     test_per_buffer_clear_uav_tracking();

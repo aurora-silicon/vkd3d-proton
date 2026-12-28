@@ -3571,6 +3571,20 @@ enum vkd3d_trailing_barrier_stage
     (VKD3D_TRAILING_BARRIER_TRANSFER | VKD3D_TRAILING_BARRIER_COMPUTE | VKD3D_TRAILING_BARRIER_GRAPHICS)
 #define VKD3D_TRAILING_BARRIER_MASK_COUNT 8u
 
+#define VKD3D_BARRIER_CHAIN_SCOPE_BUFFER (1u << 0)
+#define VKD3D_BARRIER_CHAIN_SCOPE_IMAGE  (1u << 1)
+#define VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL \
+        (VKD3D_BARRIER_CHAIN_SCOPE_BUFFER | VKD3D_BARRIER_CHAIN_SCOPE_IMAGE)
+#define VKD3D_MAX_BARRIER_CHAIN_TARGETS 64
+
+struct d3d12_barrier_chain_target
+{
+    VkPipelineStageFlags2 dst_stages;
+    uint64_t handle;
+    uint8_t scope_mask;
+    bool uav_compatible;
+};
+
 struct d3d12_command_list_sequence
 {
     struct cp_reflection_record reflections;
@@ -3593,7 +3607,9 @@ struct d3d12_command_list_sequence
     uint8_t trailing_barrier_stages;
     VkPipelineStageFlags2 uav_active_stages;
     VkPipelineStageFlags2 srv_active_stages;
+    VkPipelineStageFlags2 srv_compute_chained_stages;
     VkPipelineStageFlags2 shader_active_stages;
+    VkPipelineStageFlags2 shader_compute_chained_stages;
     VkPipelineStageFlags2 uav_active_rtas_build_stages;
     VkPipelineStageFlags2 rtas_trace_active_stages;
     VkPipelineStageFlags2 pending_uav_dst_stages;
@@ -3602,6 +3618,13 @@ struct d3d12_command_list_sequence
     VkAccessFlags2 pending_uav_dst_rtas_src_access;
     VkAccessFlags2 pending_uav_dst_rtas_access;
     VkPipelineStageFlags2 pending_rtas_war_src_stages;
+    VkPipelineStageFlags2 pending_tiler_sync_stages;
+    VkAccessFlags2 pending_tiler_sync_src_access;
+    VkAccessFlags2 pending_tiler_sync_dst_access;
+    struct d3d12_barrier_chain_target barrier_chains[VKD3D_MAX_BARRIER_CHAIN_TARGETS];
+    VkPipelineStageFlags2 barrier_chain_overflow_stages[2];
+    VkPipelineStageFlags2 barrier_chain_overflow_uav_stages[2];
+    uint32_t barrier_chain_count;
     bool uav_active_rtas_read;
     bool omitted_dgc_preprocess;
     bool omitted_rt_pipeline_stage;
