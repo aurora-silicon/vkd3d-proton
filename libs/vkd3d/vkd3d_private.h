@@ -2400,7 +2400,10 @@ struct d3d12_graphics_pipeline_state
     struct vkd3d_shader_code code[VKD3D_MAX_SHADER_STAGES];
     struct vkd3d_shader_code_debug code_debug[VKD3D_MAX_SHADER_STAGES];
     VkShaderStageFlags stage_flags;
+    VkPipelineStageFlags2 present_stages;
     VkPipelineStageFlags2 uav_access_stages;
+    VkPipelineStageFlags2 srv_access_stages;
+    VkPipelineStageFlags2 rtas_trace_stages;
     VkShaderModuleIdentifierEXT identifiers[VKD3D_MAX_SHADER_STAGES];
     VkPipelineShaderStageModuleIdentifierCreateInfoEXT identifier_create_infos[VKD3D_MAX_SHADER_STAGES];
     size_t stage_count;
@@ -3589,13 +3592,16 @@ struct d3d12_command_list_sequence
     bool has_graphics_exec_barrier;
     uint8_t trailing_barrier_stages;
     VkPipelineStageFlags2 uav_active_stages;
+    VkPipelineStageFlags2 srv_active_stages;
     VkPipelineStageFlags2 shader_active_stages;
     VkPipelineStageFlags2 uav_active_rtas_build_stages;
+    VkPipelineStageFlags2 rtas_trace_active_stages;
     VkPipelineStageFlags2 pending_uav_dst_stages;
     VkAccessFlags2 pending_uav_src_access;
     VkAccessFlags2 pending_uav_dst_access;
     VkAccessFlags2 pending_uav_dst_rtas_src_access;
     VkAccessFlags2 pending_uav_dst_rtas_access;
+    VkPipelineStageFlags2 pending_rtas_war_src_stages;
     bool uav_active_rtas_read;
     bool omitted_dgc_preprocess;
     bool omitted_rt_pipeline_stage;
