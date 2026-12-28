@@ -20,6 +20,7 @@ DESCRIPTOR_DEBUG_HEADER = REPO / "libs" / "vkd3d" / "vkd3d_descriptor_debug.h"
 COMMAND_C = REPO / "libs" / "vkd3d" / "command.c"
 DEVICE_C = REPO / "libs" / "vkd3d" / "device.c"
 WORKAROUNDS_C = REPO / "libs" / "vkd3d" / "device_workarounds.c"
+RESOURCE_C = REPO / "libs" / "vkd3d" / "resource.c"
 STATE_C = REPO / "libs" / "vkd3d" / "state.c"
 
 
@@ -77,9 +78,15 @@ class CyberpunkOverlap(unittest.TestCase):
     def test_reflection(self):
         self.run_fixture("reflection", """
             cp_reflection_signature cp_reflection_tables cp_reflection_range
-            cp_reflection_valid cp_reflection_separate cp_reflection_buffer
+            cp_reflection_valid cp_reflection_separate cp_reflection_other_memory cp_reflection_buffer
             cp_reflection_slot cp_reflection_image cp_reflection_reads cp_reflection_prove cp_reflection_submit
         """)
+
+    def test_reserved_buffers_are_marked_before_publication(self):
+        create = extract(RESOURCE_C.read_text(), r"^HRESULT d3d12_resource_create_reserved\(.*?^\}")
+        self.assertEqual(create.count("vkd3d_va_map_insert("), 1)
+        self.assertIn("object->res.sparse = true;", create)
+        self.assertLess(create.index("object->res.sparse = true;"), create.index("vkd3d_va_map_insert("))
 
     def test_heap_cap(self):
         records = "".join([

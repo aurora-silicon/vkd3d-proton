@@ -876,6 +876,10 @@ struct vkd3d_unique_resource
     /* This is used to handle views when we cannot bind it to a
      * specific ID3D12Resource, i.e. RTAS. Only allocated as needed. */
     struct vkd3d_view_map *view_map;
+
+    /* Reserved buffer: tiles of any heap can back this VA, and can change on the
+     * queue timeline. Set before the VA is published and never modified. */
+    bool sparse;
 };
 
 struct vkd3d_device_memory_allocation
