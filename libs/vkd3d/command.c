@@ -8181,6 +8181,87 @@ static void d3d12_command_list_flush_discards(struct d3d12_command_list *list,
     list->deferred_discard_count = dst;
 }
 
+static void d3d12_command_list_mark_clears_for_resource(struct d3d12_command_list *list,
+        struct d3d12_resource *resource, uint32_t *clear_mask, uint32_t *discard_mask)
+{
+    unsigned int i;
+
+    STATIC_ASSERT(VKD3D_MAX_DEFERRED_CLEAR_COUNT <= 31);
+
+    for (i = 0; i < list->deferred_clear_count; i++)
+    {
+        const struct vkd3d_deferred_clear *clear;
+        VkImageSubresourceRange clear_subresources;
+
+        if (*clear_mask & (1u << i))
+            continue;
+
+        clear = &list->deferred_clears[i];
+        clear_subresources = vk_subresource_range_from_view(clear->view);
+
+        if (clear_subresources.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+            clear_subresources.aspectMask &= clear->clear_aspects;
+
+        if (vkd3d_check_subresource_overlap(resource, NULL, clear->resource, &clear_subresources))
+            *clear_mask |= 1u << i;
+    }
+
+    for (i = 0; i < list->deferred_discard_count; i++)
+    {
+        const struct vkd3d_deferred_discard *discard;
+
+        if (*discard_mask & (1u << i))
+            continue;
+
+        discard = &list->deferred_discards[i];
+        if (vkd3d_check_subresource_overlap(resource, NULL, discard->resource, &discard->subresources))
+            *discard_mask |= 1u << i;
+    }
+}
+
+static void d3d12_command_list_flush_marked_clears(struct d3d12_command_list *list,
+        uint32_t clear_mask, uint32_t discard_mask)
+{
+    struct vkd3d_deferred_clear pending[VKD3D_MAX_DEFERRED_CLEAR_COUNT];
+    unsigned int pending_count = 0;
+    unsigned int src, dst;
+
+    if (clear_mask)
+        d3d12_command_list_check_end_of_command_list_cleanup(list);
+
+    for (src = 0, dst = 0; src < list->deferred_clear_count; src++)
+    {
+        if (clear_mask & (1u << src))
+        {
+            pending[pending_count++] = list->deferred_clears[src];
+        }
+        else
+        {
+            if (dst < src)
+                list->deferred_clears[dst] = list->deferred_clears[src];
+
+            dst++;
+        }
+    }
+
+    list->deferred_clear_count = dst;
+
+    d3d12_command_list_execute_deferred_clear_batch(list, pending, pending_count);
+
+    for (src = 0, dst = 0; src < list->deferred_discard_count; src++)
+    {
+        if (!(discard_mask & (1u << src)))
+        {
+            if (dst < src)
+                list->deferred_discards[dst] = list->deferred_discards[src];
+
+            dst++;
+        }
+    }
+
+    list->deferred_discard_count = dst;
+}
+
 static void d3d12_command_list_flush_clears(struct d3d12_command_list *list,
         struct d3d12_resource *resource, const VkImageSubresourceRange *subresources)
 {
@@ -19601,6 +19682,52 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
     /* Barriers inside render passes are allowed for timetraveling barrier reasons ... */
     d3d12_command_list_check_render_pass_validation(list, NULL, true);
 
+    /* Coalesce deferred clear flushes across the barrier batch so compatible clears merge into one pass. */
+    if (list->deferred_clear_count || list->deferred_discard_count)
+    {
+        uint32_t all_clears = (1u << list->deferred_clear_count) - 1u;
+        uint32_t all_discards = (1u << list->deferred_discard_count) - 1u;
+        uint32_t clear_mask = 0, discard_mask = 0;
+
+        for (i = 0; i < barrier_count && (clear_mask != all_clears || discard_mask != all_discards); ++i)
+        {
+            const D3D12_RESOURCE_BARRIER *current = &barriers[i];
+
+            if (current->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
+                continue;
+
+            if (current->Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+            {
+                const D3D12_RESOURCE_TRANSITION_BARRIER *transition = &current->Transition;
+                struct d3d12_resource *preserve_resource;
+
+                if (!is_valid_resource_state(transition->StateBefore) ||
+                        !is_valid_resource_state(transition->StateAfter) ||
+                        !(preserve_resource = impl_from_ID3D12Resource(transition->pResource)))
+                    continue;
+
+                if (d3d12_resource_is_texture(preserve_resource) &&
+                        (transition->StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET ||
+                         transition->StateBefore == D3D12_RESOURCE_STATE_DEPTH_WRITE))
+                    d3d12_command_list_mark_clears_for_resource(list, preserve_resource,
+                            &clear_mask, &discard_mask);
+            }
+            else if (current->Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+            {
+                struct d3d12_resource *before = impl_from_ID3D12Resource(current->Aliasing.pResourceBefore);
+                struct d3d12_resource *after = impl_from_ID3D12Resource(current->Aliasing.pResourceAfter);
+
+                if (d3d12_resource_may_alias_other_resources(before) &&
+                        d3d12_resource_may_alias_other_resources(after) &&
+                        (!before || d3d12_resource_is_texture(before)))
+                    d3d12_command_list_mark_clears_for_resource(list, before,
+                            &clear_mask, &discard_mask);
+            }
+        }
+
+        d3d12_command_list_flush_marked_clears(list, clear_mask, discard_mask);
+    }
+
     for (i = 0; i < barrier_count; ++i)
     {
         const D3D12_RESOURCE_BARRIER *current = &barriers[i];
@@ -19688,10 +19815,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                     d3d12_command_list_flush_rtas_batch(list);
                     list->rtas_batch.pending_rtas_work = false;
                 }
-
-                if (d3d12_resource_is_texture(preserve_resource) && (transition->StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET ||
-                        transition->StateBefore == D3D12_RESOURCE_STATE_DEPTH_WRITE))
-                    d3d12_command_list_flush_clears(list, preserve_resource, NULL);
 
                 /* If the resource is a host-visible image and has been used as a UAV, schedule a
                  * subresource update since we cannot know when it is being written in a shader. */
@@ -20186,10 +20309,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                         d3d12_command_list_flush_rtas_batch(list);
                         list->rtas_batch.pending_rtas_work = false;
                     }
-
-                    /* Flush pending clears for any resource that may alias with the input */
-                    if (!before || d3d12_resource_is_texture(before))
-                        d3d12_command_list_flush_clears(list, before, NULL);
 
                     d3d12_command_list_add_aliasing_barrier(list, batch, after);
 
@@ -29644,12 +29763,6 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
         list->rtas_batch.pending_rtas_work = false;
     }
 
-    if (barrier->SyncBefore & (D3D12_BARRIER_SYNC_ALL | D3D12_BARRIER_SYNC_RENDER_TARGET |
-        D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_DRAW))
-    {
-        d3d12_command_list_flush_clears(list, NULL, NULL);
-    }
-
     d3d12_command_list_merge_copy_tracking_global_barrier(list, barrier, batch);
 
     full_src_stages = src_stages;
@@ -29960,11 +30073,6 @@ static void d3d12_command_list_process_enhanced_barrier_texture(struct d3d12_com
     if (barrier->SyncAfter == D3D12_BARRIER_SYNC_SPLIT)
         return;
 
-    /* Technically, we can be a bit more conservative, but e.g. FH6 is completely broken here
-     * and expects clears to be synced without using appropriate stage flags or even layouts.
-     * There shouldn't be much of a concern to flushing clears here since it's per-resource. */
-    d3d12_command_list_flush_clears(list, resource, NULL);
-
     global_barrier.SyncBefore = barrier->SyncBefore;
     global_barrier.SyncAfter = barrier->SyncAfter;
     global_barrier.AccessBefore = barrier->AccessBefore;
@@ -30174,6 +30282,65 @@ static void STDMETHODCALLTYPE d3d12_command_list_Barrier(d3d12_command_list_ifac
 
     /* Barriers inside render passes are allowed for timetraveling barrier reasons ... */
     d3d12_command_list_check_render_pass_validation(list, NULL, true);
+
+    /* Coalesce deferred clear flushes across all barrier groups so compatible clears merge into one pass. */
+    if (list->deferred_clear_count || list->deferred_discard_count)
+    {
+        uint32_t all_clears = (1u << list->deferred_clear_count) - 1u;
+        uint32_t all_discards = (1u << list->deferred_discard_count) - 1u;
+        uint32_t clear_mask = 0, discard_mask = 0;
+
+        for (barrier_group_index = 0;
+                barrier_group_index < NumBarrierGroups && (clear_mask != all_clears || discard_mask != all_discards);
+                barrier_group_index++)
+        {
+            group = &pBarrierGroups[barrier_group_index];
+            num_barriers = group->NumBarriers;
+
+            switch (group->Type)
+            {
+                case D3D12_BARRIER_TYPE_GLOBAL:
+                    for (i = 0; i < num_barriers; i++)
+                    {
+                        if (group->pGlobalBarriers[i].SyncBefore & (D3D12_BARRIER_SYNC_ALL |
+                                D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DEPTH_STENCIL |
+                                D3D12_BARRIER_SYNC_DRAW))
+                        {
+                            d3d12_command_list_mark_clears_for_resource(list, NULL, &clear_mask, &discard_mask);
+                            break;
+                        }
+                    }
+                    break;
+
+                case D3D12_BARRIER_TYPE_BUFFER:
+                    /* Buffer barriers never require flushing texture attachment clears/discards. */
+                    break;
+
+                case D3D12_BARRIER_TYPE_TEXTURE:
+                    for (i = 0; i < num_barriers && (clear_mask != all_clears || discard_mask != all_discards); i++)
+                    {
+                        const D3D12_TEXTURE_BARRIER *tb = &group->pTextureBarriers[i];
+                        struct d3d12_resource *resource;
+
+                        if (tb->SyncAfter == D3D12_BARRIER_SYNC_SPLIT || !tb->pResource)
+                            continue;
+
+                        resource = impl_from_ID3D12Resource(tb->pResource);
+                        if (!resource || !d3d12_resource_is_texture(resource))
+                            continue;
+
+                        d3d12_command_list_mark_clears_for_resource(list, resource,
+                                &clear_mask, &discard_mask);
+                    }
+                    break;
+
+                default:
+                    break;
+            }
+        }
+
+        d3d12_command_list_flush_marked_clears(list, clear_mask, discard_mask);
+    }
 
     for (barrier_group_index = 0; barrier_group_index < NumBarrierGroups; barrier_group_index++)
     {
