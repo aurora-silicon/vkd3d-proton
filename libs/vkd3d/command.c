@@ -5616,7 +5616,8 @@ static void d3d12_command_list_check_end_of_command_list_cleanup(struct d3d12_co
     }
 }
 
-static void d3d12_command_list_resolve_transfer_waw(struct d3d12_command_list *list)
+static void d3d12_command_list_resolve_transfer_waw(struct d3d12_command_list *list,
+        VkPipelineStageFlags2 dst_stages)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkMemoryBarrier2 vk_barrier;
@@ -5632,8 +5633,8 @@ static void d3d12_command_list_resolve_transfer_waw(struct d3d12_command_list *l
         vk_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
         vk_barrier.srcStageMask = list->transfer_batch.vk_stages;
         vk_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        vk_barrier.dstStageMask = list->transfer_batch.vk_stages;
-        vk_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        vk_barrier.dstStageMask = list->transfer_batch.vk_stages | dst_stages;
+        vk_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
 
         if ((list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_RESOLVE_BIT) &&
             d3d12_device_prefers_render_pass_resolves(list->device))
@@ -5694,13 +5695,13 @@ static bool vkd3d_tracked_buffer_ranges_may_alias(VkBuffer a_buffer, VkDeviceSiz
     return a_begin < b_begin + b_size && b_begin < a_begin + a_size;
 }
 
-static void d3d12_command_list_mark_copy_buffer_write(struct d3d12_command_list *list, VkBuffer vk_buffer,
-        VkDeviceSize offset, VkDeviceSize size, bool sparse)
+static bool d3d12_command_list_check_copy_buffer_hazard(struct d3d12_command_list *list,
+        VkBuffer vk_buffer, VkDeviceSize offset, VkDeviceSize size, bool sparse)
 {
-    struct d3d12_tracked_buffer_copy *tracked_buffer;
-    bool has_existing_range = false;
-    bool has_hazard;
     unsigned int i;
+
+    if (!size || !list->transfer_batch.tracked_copy_buffer_count)
+        return false;
 
     if (sparse)
     {
@@ -5710,47 +5711,94 @@ static void d3d12_command_list_mark_copy_buffer_write(struct d3d12_command_list 
 
     for (i = 0; i < list->transfer_batch.tracked_copy_buffer_count; i++)
     {
-        tracked_buffer = &list->transfer_batch.tracked_copy_buffers[i];
+        const struct d3d12_tracked_buffer_copy *tracked_buffer =
+                &list->transfer_batch.tracked_copy_buffers[i];
 
         /* Any write to a sparse buffer will be considered to be aliasing with any other resource. */
-        has_hazard = vkd3d_tracked_buffer_ranges_may_alias(vk_buffer, offset, size,
+        if (vkd3d_tracked_buffer_ranges_may_alias(vk_buffer, offset, size,
                 tracked_buffer->vk_buffer, tracked_buffer->hazard_begin,
-                tracked_buffer->hazard_end - tracked_buffer->hazard_begin);
+                tracked_buffer->hazard_end - tracked_buffer->hazard_begin))
+            return true;
+    }
 
-        if (has_hazard)
-        {
-            /* Hazard. Inject barrier. */
-            d3d12_command_list_resolve_transfer_waw(list);
-            tracked_buffer = &list->transfer_batch.tracked_copy_buffers[0];
-            tracked_buffer->vk_buffer = vk_buffer;
-            tracked_buffer->hazard_begin = offset;
-            tracked_buffer->hazard_end = offset + size;
-            list->transfer_batch.tracked_copy_buffer_count = 1;
-            list->transfer_batch.vk_stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
-            return;
-        }
-        else if (tracked_buffer->vk_buffer == vk_buffer)
-        {
-            /* Need to keep checking for possible sparse hazards after this... */
-            tracked_buffer->hazard_begin = min(offset, tracked_buffer->hazard_begin);
-            tracked_buffer->hazard_end = max(offset + size, tracked_buffer->hazard_end);
+    return false;
+}
 
-            has_existing_range = true;
+static void d3d12_command_list_check_and_resolve_copy_buffer_hazard(struct d3d12_command_list *list,
+        VkBuffer vk_buffer, VkDeviceSize offset, VkDeviceSize size, bool sparse)
+{
+    if (d3d12_command_list_check_copy_buffer_hazard(list, vk_buffer, offset, size, sparse))
+        d3d12_command_list_resolve_transfer_waw(list, VK_PIPELINE_STAGE_2_COPY_BIT);
+}
+
+static void d3d12_command_list_mark_copy_buffer_write_stage(struct d3d12_command_list *list, VkBuffer vk_buffer,
+        VkDeviceSize offset, VkDeviceSize size, bool sparse, VkPipelineStageFlags2 vk_stage)
+{
+    struct d3d12_tracked_buffer_copy *tracked_buffer;
+    VkDeviceSize new_begin, new_end;
+    unsigned int i;
+
+    if (!size)
+        return;
+
+    if (sparse)
+    {
+        vk_buffer = VK_NULL_HANDLE;
+        offset %= VKD3D_TILE_SIZE;
+    }
+
+    if (d3d12_command_list_check_copy_buffer_hazard(list, vk_buffer, offset, size, false))
+    {
+        /* Hazard. Inject barrier. */
+        d3d12_command_list_resolve_transfer_waw(list, vk_stage);
+        tracked_buffer = &list->transfer_batch.tracked_copy_buffers[0];
+        tracked_buffer->vk_buffer = vk_buffer;
+        tracked_buffer->hazard_begin = offset;
+        tracked_buffer->hazard_end = offset + size;
+        list->transfer_batch.tracked_copy_buffer_count = 1;
+        list->transfer_batch.vk_stages |= vk_stage;
+        return;
+    }
+
+    new_begin = offset;
+    new_end = offset + size;
+
+    /* Coalesce only contiguous intervals on the same non-sparse VkBuffer;
+     * collapsing disjoint writes into a single [min, max) hull causes false WAW flushes. */
+    if (vk_buffer != VK_NULL_HANDLE)
+    {
+        for (i = 0; i < list->transfer_batch.tracked_copy_buffer_count; )
+        {
+            tracked_buffer = &list->transfer_batch.tracked_copy_buffers[i];
+            if (tracked_buffer->vk_buffer == vk_buffer &&
+                    (tracked_buffer->hazard_end == new_begin || tracked_buffer->hazard_begin == new_end))
+            {
+                new_begin = min(new_begin, tracked_buffer->hazard_begin);
+                new_end = max(new_end, tracked_buffer->hazard_end);
+                list->transfer_batch.tracked_copy_buffers[i] =
+                        list->transfer_batch.tracked_copy_buffers[--list->transfer_batch.tracked_copy_buffer_count];
+                continue;
+            }
+            i++;
         }
     }
 
-    if (has_existing_range)
-        return;
-
-    /* Keep the tracking data structures lean and mean. If we have decent overlap, this isn't a real problem. */
+    /* Keep the tracking data structures lean and mean. If we hit capacity, resolve and start fresh. */
     if (list->transfer_batch.tracked_copy_buffer_count == ARRAY_SIZE(list->transfer_batch.tracked_copy_buffers))
-        d3d12_command_list_resolve_transfer_waw(list);
+        d3d12_command_list_resolve_transfer_waw(list, vk_stage);
 
     tracked_buffer = &list->transfer_batch.tracked_copy_buffers[list->transfer_batch.tracked_copy_buffer_count++];
     tracked_buffer->vk_buffer = vk_buffer;
-    tracked_buffer->hazard_begin = offset;
-    tracked_buffer->hazard_end = offset + size;
-    list->transfer_batch.vk_stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
+    tracked_buffer->hazard_begin = new_begin;
+    tracked_buffer->hazard_end = new_end;
+    list->transfer_batch.vk_stages |= vk_stage;
+}
+
+static void d3d12_command_list_mark_copy_buffer_write(struct d3d12_command_list *list, VkBuffer vk_buffer,
+        VkDeviceSize offset, VkDeviceSize size, bool sparse)
+{
+    d3d12_command_list_mark_copy_buffer_write_stage(list, vk_buffer, offset, size, sparse,
+            VK_PIPELINE_STAGE_2_COPY_BIT);
 }
 
 static VkImageLayout dsv_plane_optimal_mask_to_layout(uint32_t plane_optimal_mask, VkImageAspectFlags image_aspects)
@@ -9264,7 +9312,7 @@ void d3d12_command_list_decay_tracked_state(struct d3d12_command_list *list)
     d3d12_command_list_decay_optimal_dsv_resources(list);
 
     /* If we have some pending copy barriers, need to resolve those now, since we cannot track across command lists. */
-    d3d12_command_list_resolve_transfer_waw(list);
+    d3d12_command_list_resolve_transfer_waw(list, VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT);
 
     /* If there are pending subresource updates, execute them now that all other operations have completed */
     d3d12_command_list_flush_subresource_updates(list);
@@ -13211,6 +13259,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_
     VKD3D_BREADCRUMB_RESOURCE(dst_resource);
     VKD3D_BREADCRUMB_BUFFER_COPY(&buffer_copy);
 
+    d3d12_command_list_check_and_resolve_copy_buffer_hazard(list, copy_info.srcBuffer, buffer_copy.srcOffset, buffer_copy.size,
+            !!(src_resource->flags & VKD3D_RESOURCE_RESERVED));
     d3d12_command_list_mark_copy_buffer_write(list, copy_info.dstBuffer, buffer_copy.dstOffset, buffer_copy.size,
             !!(dst_resource->flags & VKD3D_RESOURCE_RESERVED));
     d3d12_command_list_mark_trailing_barrier(list, VKD3D_TRAILING_BARRIER_TRANSFER, false);
@@ -14406,12 +14456,23 @@ static void d3d12_command_list_before_copy_texture_region(struct d3d12_command_l
      * This should only apply to placed resources since a full subresource copy write can take aliasing ownership.
      * For committed we should never have to transition ever once we have left UNDEFINED. */
 
-    /* Check for WAW hazards that escape the batching logic. */
+    /* Check for WAW/RAW hazards that escape the batching logic. */
     if (info->batch_type == VKD3D_BATCH_TYPE_COPY_BUFFER_TO_IMAGE)
     {
+        VkDeviceSize src_end = src_resource->mem.offset + src_resource->desc.Width;
+        VkDeviceSize src_offset = info->copy.buffer_image.bufferOffset;
+
         d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, batch,
                 dst_resource->res.vk_image, info->dst.SubresourceIndex,
                 info->copy.buffer_image.imageOffset, info->copy.buffer_image.imageExtent);
+
+        if (src_offset < src_end && d3d12_command_list_check_copy_buffer_hazard(list,
+                src_resource->res.vk_buffer, src_offset, src_end - src_offset,
+                !!(src_resource->flags & VKD3D_RESOURCE_RESERVED)))
+        {
+            d3d12_command_list_debug_mark_label(list, "Transfer RAW (buffer)", 0.8f, 1.0f, 0.8f, 1.0f);
+            d3d12_command_list_merge_copy_tracking(list, batch);
+        }
     }
     else if (info->batch_type == VKD3D_BATCH_TYPE_COPY_IMAGE)
     {
@@ -14792,7 +14853,7 @@ static void d3d12_command_list_copy_texture_region(struct d3d12_command_list *li
         if (info->needs_conversion)
         {
             /* Buffer WAW tracking doesn't know about compute, so flush that here */
-            d3d12_command_list_resolve_transfer_waw(list);
+            d3d12_command_list_resolve_transfer_waw(list, 0);
 
             d3d12_command_list_copy_image_to_buffer_compute(list, info,
                     dst_resource, src_resource);
@@ -15131,6 +15192,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
         VKD3D_BREADCRUMB_RESOURCE(dst_resource);
         VKD3D_BREADCRUMB_BUFFER_COPY(&vk_buffer_copy);
 
+        d3d12_command_list_check_and_resolve_copy_buffer_hazard(list, copy_info.srcBuffer, vk_buffer_copy.srcOffset, vk_buffer_copy.size,
+                !!(src_resource->flags & VKD3D_RESOURCE_RESERVED));
         d3d12_command_list_mark_copy_buffer_write(list, copy_info.dstBuffer, vk_buffer_copy.dstOffset, vk_buffer_copy.size,
                 !!(dst_resource->flags & VKD3D_RESOURCE_RESERVED));
         d3d12_command_list_mark_trailing_barrier(list, VKD3D_TRAILING_BARRIER_TRANSFER, false);
@@ -15530,8 +15593,9 @@ static void d3d12_command_list_end_wbi_batch(struct d3d12_command_list *list)
             if (flush)
             {
                 /* WBI only uses VAs, so need to assume sparse for sync purposes */
-                d3d12_command_list_mark_copy_buffer_write(list, list->wbi_batch.buffers[first],
-                    list->wbi_batch.offsets[first], (next - first) * sizeof(uint32_t), true);
+                d3d12_command_list_mark_copy_buffer_write_stage(list, list->wbi_batch.buffers[first],
+                    list->wbi_batch.offsets[first], (next - first) * sizeof(uint32_t), true,
+                    VK_PIPELINE_STAGE_2_CLEAR_BIT);
 
                 /* Need to explicitly block resume here since WriteBufferImmediate() can
                  * normally be called inside a render pass and doesn't get the automatic
@@ -15710,8 +15774,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
 
             vk_global_barrier.srcStageMask = list->transfer_batch.vk_stages;
             vk_global_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            vk_global_barrier.dstStageMask = list->transfer_batch.vk_stages;
-            vk_global_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            vk_global_barrier.dstStageMask = list->transfer_batch.vk_stages | VK_PIPELINE_STAGE_2_COPY_BIT;
+            vk_global_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
 
             d3d12_command_list_reset_transfer_waw_tracking(list);
         }
@@ -15802,6 +15866,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
         copy_info.regionCount = 1;
         copy_info.pRegions = &buffer_copy;
 
+        d3d12_command_list_check_and_resolve_copy_buffer_hazard(list, copy_info.srcBuffer, buffer_copy.srcOffset, buffer_copy.size,
+                !!((copy_to_buffer ? tiled_res : linear_res)->flags & VKD3D_RESOURCE_RESERVED));
         d3d12_command_list_mark_copy_buffer_write(list, copy_info.dstBuffer, buffer_copy.dstOffset, buffer_copy.size,
                 !!((copy_to_buffer ? linear_res : tiled_res)->flags & VKD3D_RESOURCE_RESERVED));
         VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
@@ -19140,12 +19206,17 @@ static bool d3d12_command_list_narrow_compute_burst_barrier(struct d3d12_command
 static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *list,
         struct d3d12_command_list_barrier_batch *batch)
 {
+    VkPipelineStageFlags2 dst_stages = list->transfer_batch.vk_stages;
+
+    if (dst_stages & (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT))
+        dst_stages |= VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+
     /* If we're going to do transfer barriers and we have
      * pending copies in flight which need to be synchronized,
      * we should just resolve that while we're at it. */
     d3d12_command_list_barrier_batch_add_global_transition(list, batch,
             list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            dst_stages, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
     if (list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_COPY_BIT)
     {
@@ -19212,7 +19283,7 @@ static void d3d12_command_list_merge_copy_tracking_transition(struct d3d12_comma
     if (decayed_image)
         return;
 
-    if ((list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_COPY_BIT) && (
+    if ((list->transfer_batch.vk_stages & (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT)) && (
             transition->StateBefore == D3D12_RESOURCE_STATE_COPY_DEST ||
             transition->StateAfter == D3D12_RESOURCE_STATE_COPY_DEST))
     {
@@ -24018,7 +24089,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
 
         d3d12_command_list_read_query_range(list, query_heap->vk_query_pool, start_index, query_count);
         d3d12_command_list_mark_copy_buffer_write(list, buffer->res.vk_buffer,
-                buffer->mem.offset + aligned_dst_buffer_offset, sizeof(uint64_t),
+                buffer->mem.offset + aligned_dst_buffer_offset, (VkDeviceSize)query_count * stride,
                 !!(buffer->flags & VKD3D_RESOURCE_RESERVED));
         d3d12_command_list_mark_trailing_barrier(list, VKD3D_TRAILING_BARRIER_TRANSFER, false);
         VK_CALL(vkCmdCopyQueryPoolResults(list->cmd.vk_command_buffer, query_heap->vk_query_pool,
@@ -28953,7 +29024,7 @@ static void d3d12_command_list_merge_copy_tracking_global_barrier(struct d3d12_c
     /* If we're going to do transfer barriers and we have
      * pending copies in flight which need to be synchronized,
      * we should just resolve that while we're at it. */
-    if ((list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_COPY_BIT) &&
+    if ((list->transfer_batch.vk_stages & (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT)) &&
             (d3d12_barrier_accesses_copy_dest(barrier->SyncBefore, barrier->AccessBefore) ||
              d3d12_barrier_accesses_copy_dest(barrier->SyncAfter, barrier->AccessAfter)))
     {
