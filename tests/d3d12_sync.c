@@ -2848,3 +2848,177 @@ void test_uav_barrier_rtas_after_texture_uav(void)
     ID3D12Device5_Release(device5);
     destroy_test_context(&context);
 }
+
+void test_uav_barrier_compute_queue_to_rtas_build(void)
+{
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild_info;
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs;
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build_desc;
+    D3D12_RAYTRACING_GEOMETRY_DESC geom_desc;
+    D3D12_ROOT_SIGNATURE_DESC root_signature_desc;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5;
+    D3D12_COMMAND_QUEUE_DESC queue_desc;
+    D3D12_ROOT_PARAMETER root_parameters[2];
+    ID3D12GraphicsCommandList4 *compute_list4;
+    ID3D12GraphicsCommandList *compute_list;
+    ID3D12CommandAllocator *compute_allocator;
+    ID3D12CommandQueue *compute_queue;
+    ID3D12PipelineState *compute_pso;
+    ID3D12Resource *vbo, *upload, *rtas, *scratch;
+    struct test_context_desc desc;
+    struct test_context context;
+    ID3D12Device5 *device5;
+    uint64_t scratch_size;
+    HRESULT hr;
+
+    static const DWORD cs_code[] =
+    {
+        0x43425844, 0x7909aab0, 0xf8576455, 0x58f9dd61, 0x3e7e64f0, 0x00000001, 0x000000e0, 0x00000003,
+        0x0000002c, 0x0000003c, 0x0000004c, 0x4e475349, 0x00000008, 0x00000000, 0x00000008, 0x4e47534f,
+        0x00000008, 0x00000000, 0x00000008, 0x58454853, 0x0000008c, 0x00050050, 0x00000023, 0x0100086a,
+        0x04000059, 0x00208e46, 0x00000000, 0x00000001, 0x0300009d, 0x0011e000, 0x00000001, 0x02000068,
+        0x00000001, 0x0400009b, 0x00000040, 0x00000001, 0x00000001, 0x0800001e, 0x00100012, 0x00000000,
+        0x0020800a, 0x00000000, 0x00000000, 0x00004001, 0x0000000a, 0x0a0000ac, 0x0011e000, 0x00000001,
+        0x00004001, 0x00000000, 0x0020800a, 0x00000000, 0x00000000, 0x0010000a, 0x00000000, 0x0100003e,
+    };
+    static const float triangle_verts[9] =
+    {
+        0.0f, 0.5f, 0.0f,
+        0.5f, -0.5f, 0.0f,
+        -0.5f, -0.5f, 0.0f,
+    };
+
+    memset(&desc, 0, sizeof(desc));
+    desc.no_root_signature = true;
+    desc.no_pipeline = true;
+    desc.no_render_target = true;
+    if (!init_test_context(&context, &desc))
+        return;
+
+    memset(&options5, 0, sizeof(options5));
+    hr = ID3D12Device_CheckFeatureSupport(context.device, D3D12_FEATURE_D3D12_OPTIONS5,
+            &options5, sizeof(options5));
+    if (FAILED(hr) || options5.RaytracingTier < D3D12_RAYTRACING_TIER_1_0)
+    {
+        skip("Raytracing Tier 1.0 not supported.\n");
+        destroy_test_context(&context);
+        return;
+    }
+
+    hr = ID3D12Device_QueryInterface(context.device, &IID_ID3D12Device5, (void **)&device5);
+    ok(hr == S_OK, "Failed to query ID3D12Device5, hr %#x.\n", (int)hr);
+
+    memset(&queue_desc, 0, sizeof(queue_desc));
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    hr = ID3D12Device_CreateCommandQueue(context.device, &queue_desc,
+            &IID_ID3D12CommandQueue, (void **)&compute_queue);
+    ok(hr == S_OK, "Failed to create compute queue, hr %#x.\n", (int)hr);
+    hr = ID3D12Device_CreateCommandAllocator(context.device, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            &IID_ID3D12CommandAllocator, (void **)&compute_allocator);
+    ok(hr == S_OK, "Failed to create compute allocator, hr %#x.\n", (int)hr);
+    hr = ID3D12Device_CreateCommandList(context.device, 0, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            compute_allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&compute_list);
+    ok(hr == S_OK, "Failed to create compute command list, hr %#x.\n", (int)hr);
+    hr = ID3D12GraphicsCommandList_QueryInterface(compute_list,
+            &IID_ID3D12GraphicsCommandList4, (void **)&compute_list4);
+    ok(hr == S_OK, "Failed to query ID3D12GraphicsCommandList4, hr %#x.\n", (int)hr);
+
+    root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    root_parameters[0].Descriptor.ShaderRegister = 1;
+    root_parameters[0].Descriptor.RegisterSpace = 0;
+    root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_parameters[1].Constants.ShaderRegister = 0;
+    root_parameters[1].Constants.RegisterSpace = 0;
+    root_parameters[1].Constants.Num32BitValues = 1;
+    root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_signature_desc.NumParameters = ARRAY_SIZE(root_parameters);
+    root_signature_desc.pParameters = root_parameters;
+    root_signature_desc.NumStaticSamplers = 0;
+    root_signature_desc.pStaticSamplers = NULL;
+    root_signature_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    hr = create_root_signature(context.device, &root_signature_desc, &context.root_signature);
+    ok(hr == S_OK, "Failed to create root signature, hr %#x.\n", (int)hr);
+
+    compute_pso = create_compute_pipeline_state(context.device, context.root_signature,
+            shader_bytecode(cs_code, sizeof(cs_code)));
+
+    upload = create_upload_buffer(context.device, sizeof(triangle_verts), triangle_verts);
+    vbo = create_default_buffer(context.device, 256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    ID3D12GraphicsCommandList_CopyBufferRegion(compute_list, vbo, 0, upload, 0, sizeof(triangle_verts));
+    transition_resource_state(compute_list, vbo,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    memset(&geom_desc, 0, sizeof(geom_desc));
+    geom_desc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    geom_desc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geom_desc.Triangles.VertexBuffer.StartAddress = ID3D12Resource_GetGPUVirtualAddress(vbo);
+    geom_desc.Triangles.VertexBuffer.StrideInBytes = 3 * sizeof(float);
+    geom_desc.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+    geom_desc.Triangles.VertexCount = 3;
+
+    memset(&inputs, 0, sizeof(inputs));
+    inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+    inputs.NumDescs = 1;
+    inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    inputs.pGeometryDescs = &geom_desc;
+
+    memset(&prebuild_info, 0, sizeof(prebuild_info));
+    ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(device5, &inputs, &prebuild_info);
+    ok(prebuild_info.ResultDataMaxSizeInBytes > 0, "Expected non-zero RTAS size.\n");
+
+    scratch_size = prebuild_info.ScratchDataSizeInBytes;
+    if (scratch_size < 256)
+        scratch_size = 256;
+
+    rtas = create_default_buffer(context.device, prebuild_info.ResultDataMaxSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    scratch = create_default_buffer(context.device, scratch_size,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    /* Compute dispatch updates vertex buffer in UAV state on a COMPUTE queue,
+     * followed by a UAV barrier whose deferred non-compute dst stage is solely
+     * ACCELERATION_STRUCTURE_BUILD_BIT_KHR (must preserve SHADER_READ_BIT),
+     * then builds a BLAS reading that vertex buffer. */
+    ID3D12GraphicsCommandList_SetComputeRootSignature(compute_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(compute_list, compute_pso);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(compute_list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(vbo));
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(compute_list, 1, 0, 0);
+    ID3D12GraphicsCommandList_Dispatch(compute_list, 1, 1, 1);
+    uav_barrier(compute_list, vbo);
+
+    memset(&build_desc, 0, sizeof(build_desc));
+    build_desc.DestAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(rtas);
+    build_desc.Inputs = inputs;
+    build_desc.ScratchAccelerationStructureData = ID3D12Resource_GetGPUVirtualAddress(scratch);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(compute_list4, &build_desc, 0, NULL);
+    uav_barrier(compute_list, NULL);
+
+    /* Repeat with a NULL UAV barrier after pure compute work before RTAS build. */
+    ID3D12GraphicsCommandList_Dispatch(compute_list, 1, 1, 1);
+    uav_barrier(compute_list, NULL);
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(compute_list4, &build_desc, 0, NULL);
+    uav_barrier(compute_list, rtas);
+
+    hr = ID3D12GraphicsCommandList_Close(compute_list);
+    ok(hr == S_OK, "Failed to close compute command list, hr %#x.\n", (int)hr);
+    exec_command_list(compute_queue, compute_list);
+    wait_queue_idle(context.device, compute_queue);
+
+    ID3D12Resource_Release(scratch);
+    ID3D12Resource_Release(rtas);
+    ID3D12Resource_Release(vbo);
+    ID3D12Resource_Release(upload);
+    ID3D12PipelineState_Release(compute_pso);
+    ID3D12GraphicsCommandList4_Release(compute_list4);
+    ID3D12GraphicsCommandList_Release(compute_list);
+    ID3D12CommandAllocator_Release(compute_allocator);
+    ID3D12CommandQueue_Release(compute_queue);
+    ID3D12Device5_Release(device5);
+    destroy_test_context(&context);
+}
