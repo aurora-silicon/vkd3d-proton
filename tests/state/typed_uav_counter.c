@@ -349,6 +349,7 @@ struct vkd3d_descriptor_set_context
 struct recorded_descriptor
 {
     bool written;
+    bool via_cached_null;
     VkDescriptorType type;
     VkDeviceAddress address;
     VkDeviceSize range;
@@ -383,11 +384,33 @@ static void stub_vkGetDescriptorEXT(VkDevice device, const VkDescriptorGetInfoEX
     assert(addr != NULL);
 
     dst->written = true;
+    dst->via_cached_null = false;
     dst->type = info->type;
     dst->address = addr->address;
     dst->range = addr->range;
     dst->format = addr->format;
     dst->data_size = data_size;
+}
+
+static void d3d12_desc_write_cached_null_payload(struct d3d12_device *device,
+        VkDescriptorType type, size_t size, void *descriptor)
+{
+    struct recorded_descriptor *dst = NULL;
+
+    (void)device;
+    if (descriptor == active_desc_split.heap->payloads[0])
+        dst = &recorded_set0;
+    else if (descriptor == active_desc_split.heap->payloads[1])
+        dst = &recorded_set1;
+    assert(dst != NULL);
+
+    dst->written = true;
+    dst->via_cached_null = true;
+    dst->type = type;
+    dst->address = 0;
+    dst->range = VK_WHOLE_SIZE;
+    dst->format = VK_FORMAT_UNDEFINED;
+    dst->data_size = size;
 }
 
 static void stub_vkUpdateDescriptorSets(VkDevice device, uint32_t write_count,
@@ -843,11 +866,14 @@ static void test_create_buffer_uav_descriptors(void)
     assert(recorded_set0.format == VK_FORMAT_R32G32B32A32_UINT);
     assert(raw_vas[3] == 0);
 
-    /* 4. Typed UAV counter WITHOUT counter_resource (stride 24, non-texel stride): preserves null fallback */
+    /* 4. Typed UAV counter WITHOUT counter_resource (stride 24, non-texel stride):
+     *    uses cached NULL STORAGE_TEXEL_BUFFER payload (zero vkGetDescriptorEXT call). */
     reset_uav_fixture(&heap, &types, &view, raw_vas);
     desc.Buffer.StructureByteStride = 24;
     vkd3d_create_buffer_uav(0, &dev, &buf, NULL, &desc);
-    assert(recorded_set0.written && recorded_set0.address == 0 && recorded_set0.range == VK_WHOLE_SIZE);
+    assert(recorded_set0.written && recorded_set0.via_cached_null);
+    assert(recorded_set0.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+    assert(recorded_set0.address == 0 && recorded_set0.range == VK_WHOLE_SIZE);
     assert(recorded_set0.format == VK_FORMAT_UNDEFINED);
     assert(raw_vas[3] == 0);
 
