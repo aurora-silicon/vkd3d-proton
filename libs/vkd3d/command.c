@@ -5695,31 +5695,82 @@ static bool vkd3d_tracked_buffer_ranges_may_alias(VkBuffer a_buffer, VkDeviceSiz
     return a_begin < b_begin + b_size && b_begin < a_begin + a_size;
 }
 
+static unsigned int vkd3d_tracked_copy_buffer_lower_bound(
+        const struct d3d12_tracked_buffer_copy *entries, unsigned int lo, unsigned int hi,
+        VkBuffer vk_buffer, VkDeviceSize offset)
+{
+    uint64_t key = (uint64_t)vk_buffer;
+
+    while (lo < hi)
+    {
+        unsigned int mid = lo + (hi - lo) / 2;
+        uint64_t mid_key = (uint64_t)entries[mid].vk_buffer;
+
+        if (mid_key < key || (mid_key == key && entries[mid].hazard_begin < offset))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+
+    return lo;
+}
+
 static bool d3d12_command_list_check_copy_buffer_hazard(struct d3d12_command_list *list,
         VkBuffer vk_buffer, VkDeviceSize offset, VkDeviceSize size, bool sparse)
 {
+    const struct d3d12_tracked_buffer_copy *entries = list->transfer_batch.tracked_copy_buffers;
+    unsigned int count = list->transfer_batch.tracked_copy_buffer_count;
+    unsigned int sparse_end = 0;
+    unsigned int pos;
     unsigned int i;
 
-    if (!size || !list->transfer_batch.tracked_copy_buffer_count)
+    if (!size || !count)
         return false;
 
-    if (sparse)
+    if (sparse || vk_buffer == VK_NULL_HANDLE)
     {
-        vk_buffer = VK_NULL_HANDLE;
         offset %= VKD3D_TILE_SIZE;
+        for (i = 0; i < count; i++)
+        {
+            /* Any write to a sparse buffer will be considered to be aliasing with any other resource. */
+            if (vkd3d_tracked_buffer_ranges_may_alias(VK_NULL_HANDLE, offset, size,
+                    entries[i].vk_buffer, entries[i].hazard_begin,
+                    entries[i].hazard_end - entries[i].hazard_begin))
+                return true;
+        }
+        return false;
     }
 
-    for (i = 0; i < list->transfer_batch.tracked_copy_buffer_count; i++)
+    /* Sparse entries (VK_NULL_HANDLE) are stored as a contiguous prefix [0 .. sparse_end). */
+    if (entries[0].vk_buffer == VK_NULL_HANDLE)
     {
-        const struct d3d12_tracked_buffer_copy *tracked_buffer =
-                &list->transfer_batch.tracked_copy_buffers[i];
-
-        /* Any write to a sparse buffer will be considered to be aliasing with any other resource. */
-        if (vkd3d_tracked_buffer_ranges_may_alias(vk_buffer, offset, size,
-                tracked_buffer->vk_buffer, tracked_buffer->hazard_begin,
-                tracked_buffer->hazard_end - tracked_buffer->hazard_begin))
-            return true;
+        for (i = 0; i < count && entries[i].vk_buffer == VK_NULL_HANDLE; i++)
+        {
+            if (vkd3d_tracked_buffer_ranges_may_alias(vk_buffer, offset, size,
+                    VK_NULL_HANDLE, entries[i].hazard_begin,
+                    entries[i].hazard_end - entries[i].hazard_begin))
+                return true;
+        }
+        sparse_end = i;
+        if (sparse_end == count)
+            return false;
     }
+
+    /* Fast-path reject when vk_buffer lies outside the sorted non-sparse range
+     * (common for CopyBufferRegion reading from staging/upload buffers). */
+    if ((uint64_t)vk_buffer < (uint64_t)entries[sparse_end].vk_buffer ||
+            (uint64_t)vk_buffer > (uint64_t)entries[count - 1].vk_buffer)
+        return false;
+
+    pos = vkd3d_tracked_copy_buffer_lower_bound(entries, sparse_end, count, vk_buffer, offset);
+
+    if (pos > sparse_end && entries[pos - 1].vk_buffer == vk_buffer &&
+            entries[pos - 1].hazard_end > offset)
+        return true;
+
+    if (pos < count && entries[pos].vk_buffer == vk_buffer &&
+            entries[pos].hazard_begin < offset + size)
+        return true;
 
     return false;
 }
@@ -5734,9 +5785,13 @@ static void d3d12_command_list_check_and_resolve_copy_buffer_hazard(struct d3d12
 static void d3d12_command_list_mark_copy_buffer_write_stage(struct d3d12_command_list *list, VkBuffer vk_buffer,
         VkDeviceSize offset, VkDeviceSize size, bool sparse, VkPipelineStageFlags2 vk_stage)
 {
-    struct d3d12_tracked_buffer_copy *tracked_buffer;
-    VkDeviceSize new_begin, new_end;
-    unsigned int i;
+    struct d3d12_tracked_buffer_copy *entries = list->transfer_batch.tracked_copy_buffers;
+    unsigned int count = list->transfer_batch.tracked_copy_buffer_count;
+    VkDeviceSize end;
+    unsigned int sparse_end = 0;
+    unsigned int pos, i;
+    bool has_left, has_right;
+    bool merge_left, merge_right;
 
     if (!size)
         return;
@@ -5747,50 +5802,164 @@ static void d3d12_command_list_mark_copy_buffer_write_stage(struct d3d12_command
         offset %= VKD3D_TILE_SIZE;
     }
 
-    if (d3d12_command_list_check_copy_buffer_hazard(list, vk_buffer, offset, size, false))
+    end = offset + size;
+
+    if (!count)
     {
-        /* Hazard. Inject barrier. */
-        d3d12_command_list_resolve_transfer_waw(list, vk_stage);
-        tracked_buffer = &list->transfer_batch.tracked_copy_buffers[0];
-        tracked_buffer->vk_buffer = vk_buffer;
-        tracked_buffer->hazard_begin = offset;
-        tracked_buffer->hazard_end = offset + size;
+        entries[0].vk_buffer = vk_buffer;
+        entries[0].hazard_begin = offset;
+        entries[0].hazard_end = end;
         list->transfer_batch.tracked_copy_buffer_count = 1;
         list->transfer_batch.vk_stages |= vk_stage;
         return;
     }
 
-    new_begin = offset;
-    new_end = offset + size;
+    if (vk_buffer == VK_NULL_HANDLE)
+    {
+        if (d3d12_command_list_check_copy_buffer_hazard(list, VK_NULL_HANDLE, offset, size, false))
+            goto resolve_hazard;
+
+        if (count == ARRAY_SIZE(list->transfer_batch.tracked_copy_buffers))
+        {
+            d3d12_command_list_resolve_transfer_waw(list, vk_stage);
+            count = 0;
+        }
+        else
+        {
+            memmove(&entries[1], &entries[0], count * sizeof(*entries));
+        }
+
+        entries[0].vk_buffer = VK_NULL_HANDLE;
+        entries[0].hazard_begin = offset;
+        entries[0].hazard_end = end;
+        list->transfer_batch.tracked_copy_buffer_count = count + 1;
+        list->transfer_batch.vk_stages |= vk_stage;
+        return;
+    }
+
+    /* Fast path when no sparse entries are tracked: monotonic tail coalesce / append in O(1). */
+    if (entries[0].vk_buffer != VK_NULL_HANDLE)
+    {
+        struct d3d12_tracked_buffer_copy *last = &entries[count - 1];
+
+        if (last->vk_buffer == vk_buffer)
+        {
+            if (offset == last->hazard_end)
+            {
+                last->hazard_end = end;
+                list->transfer_batch.vk_stages |= vk_stage;
+                return;
+            }
+            if (offset > last->hazard_end)
+            {
+                if (count == ARRAY_SIZE(list->transfer_batch.tracked_copy_buffers))
+                {
+                    d3d12_command_list_resolve_transfer_waw(list, vk_stage);
+                    count = 0;
+                }
+                entries[count].vk_buffer = vk_buffer;
+                entries[count].hazard_begin = offset;
+                entries[count].hazard_end = end;
+                list->transfer_batch.tracked_copy_buffer_count = count + 1;
+                list->transfer_batch.vk_stages |= vk_stage;
+                return;
+            }
+        }
+        else if ((uint64_t)vk_buffer > (uint64_t)last->vk_buffer)
+        {
+            if (count == ARRAY_SIZE(list->transfer_batch.tracked_copy_buffers))
+            {
+                d3d12_command_list_resolve_transfer_waw(list, vk_stage);
+                count = 0;
+            }
+            entries[count].vk_buffer = vk_buffer;
+            entries[count].hazard_begin = offset;
+            entries[count].hazard_end = end;
+            list->transfer_batch.tracked_copy_buffer_count = count + 1;
+            list->transfer_batch.vk_stages |= vk_stage;
+            return;
+        }
+    }
+    else
+    {
+        for (i = 0; i < count && entries[i].vk_buffer == VK_NULL_HANDLE; i++)
+        {
+            if (vkd3d_tracked_buffer_ranges_may_alias(vk_buffer, offset, size,
+                    VK_NULL_HANDLE, entries[i].hazard_begin,
+                    entries[i].hazard_end - entries[i].hazard_begin))
+                goto resolve_hazard;
+        }
+        sparse_end = i;
+    }
+
+    pos = vkd3d_tracked_copy_buffer_lower_bound(entries, sparse_end, count, vk_buffer, offset);
+
+    has_left = pos > sparse_end && entries[pos - 1].vk_buffer == vk_buffer;
+    if (has_left && entries[pos - 1].hazard_end > offset)
+        goto resolve_hazard;
+
+    has_right = pos < count && entries[pos].vk_buffer == vk_buffer;
+    if (has_right && entries[pos].hazard_begin < end)
+        goto resolve_hazard;
 
     /* Coalesce only contiguous intervals on the same non-sparse VkBuffer;
      * collapsing disjoint writes into a single [min, max) hull causes false WAW flushes. */
-    if (vk_buffer != VK_NULL_HANDLE)
+    merge_left = has_left && entries[pos - 1].hazard_end == offset;
+    merge_right = has_right && entries[pos].hazard_begin == end;
+
+    if (merge_left && merge_right)
     {
-        for (i = 0; i < list->transfer_batch.tracked_copy_buffer_count; )
-        {
-            tracked_buffer = &list->transfer_batch.tracked_copy_buffers[i];
-            if (tracked_buffer->vk_buffer == vk_buffer &&
-                    (tracked_buffer->hazard_end == new_begin || tracked_buffer->hazard_begin == new_end))
-            {
-                new_begin = min(new_begin, tracked_buffer->hazard_begin);
-                new_end = max(new_end, tracked_buffer->hazard_end);
-                list->transfer_batch.tracked_copy_buffers[i] =
-                        list->transfer_batch.tracked_copy_buffers[--list->transfer_batch.tracked_copy_buffer_count];
-                continue;
-            }
-            i++;
-        }
+        entries[pos - 1].hazard_end = entries[pos].hazard_end;
+        if (pos + 1 < count)
+            memmove(&entries[pos], &entries[pos + 1], (count - pos - 1) * sizeof(*entries));
+        list->transfer_batch.tracked_copy_buffer_count = count - 1;
+        list->transfer_batch.vk_stages |= vk_stage;
+        return;
+    }
+
+    if (merge_left)
+    {
+        entries[pos - 1].hazard_end = end;
+        list->transfer_batch.vk_stages |= vk_stage;
+        return;
+    }
+
+    if (merge_right)
+    {
+        entries[pos].hazard_begin = offset;
+        list->transfer_batch.vk_stages |= vk_stage;
+        return;
     }
 
     /* Keep the tracking data structures lean and mean. If we hit capacity, resolve and start fresh. */
-    if (list->transfer_batch.tracked_copy_buffer_count == ARRAY_SIZE(list->transfer_batch.tracked_copy_buffers))
+    if (count == ARRAY_SIZE(list->transfer_batch.tracked_copy_buffers))
+    {
         d3d12_command_list_resolve_transfer_waw(list, vk_stage);
+        entries[0].vk_buffer = vk_buffer;
+        entries[0].hazard_begin = offset;
+        entries[0].hazard_end = end;
+        list->transfer_batch.tracked_copy_buffer_count = 1;
+        list->transfer_batch.vk_stages |= vk_stage;
+        return;
+    }
 
-    tracked_buffer = &list->transfer_batch.tracked_copy_buffers[list->transfer_batch.tracked_copy_buffer_count++];
-    tracked_buffer->vk_buffer = vk_buffer;
-    tracked_buffer->hazard_begin = new_begin;
-    tracked_buffer->hazard_end = new_end;
+    if (pos < count)
+        memmove(&entries[pos + 1], &entries[pos], (count - pos) * sizeof(*entries));
+
+    entries[pos].vk_buffer = vk_buffer;
+    entries[pos].hazard_begin = offset;
+    entries[pos].hazard_end = end;
+    list->transfer_batch.tracked_copy_buffer_count = count + 1;
+    list->transfer_batch.vk_stages |= vk_stage;
+    return;
+
+resolve_hazard:
+    /* Hazard. Inject barrier. */
+    d3d12_command_list_resolve_transfer_waw(list, vk_stage);
+    entries[0].vk_buffer = vk_buffer;
+    entries[0].hazard_begin = offset;
+    entries[0].hazard_end = end;
+    list->transfer_batch.tracked_copy_buffer_count = 1;
     list->transfer_batch.vk_stages |= vk_stage;
 }
 
