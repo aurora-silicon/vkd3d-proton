@@ -401,6 +401,7 @@ struct vkd3d_va_map
     struct vkd3d_va_tree va_tree;
 
     pthread_mutex_t mutex;
+    spinlock_t small_entries_lock;
 
     struct vkd3d_unique_resource **small_entries;
     size_t small_entries_size;
@@ -6643,7 +6644,9 @@ static inline unsigned int d3d12_device_get_descriptor_handle_increment_size(
             return sizeof(struct d3d12_rtv_desc);
 
         default:
+#ifndef VKD3D_NO_TRACE_MESSAGES
             FIXME("Unhandled type %#x.\n", descriptor_heap_type);
+#endif
             return 0;
     }
 }

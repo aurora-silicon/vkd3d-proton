@@ -16641,7 +16641,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetPrimitiveTopology(d3d12_co
 
     if (topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
     {
+#ifndef VKD3D_NO_TRACE_MESSAGES
         WARN("Ignoring D3D_PRIMITIVE_TOPOLOGY_UNDEFINED.\n");
+#endif
         return;
     }
 
@@ -16724,7 +16726,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetScissorRects(d3d12_command
 
     if (rect_count > ARRAY_SIZE(dyn_state->scissors))
     {
+#ifndef VKD3D_NO_TRACE_MESSAGES
         FIXME_ONCE("Rect count %u > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE.\n", rect_count);
+#endif
         rect_count = ARRAY_SIZE(dyn_state->scissors);
     }
 
@@ -16748,7 +16752,14 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetScissorRects(d3d12_command
     if (dyn_state->scissor_count != rect_count)
     {
         if (rect_count < dyn_state->scissor_count)
-            memset(&dyn_state->scissors[rect_count], 0, sizeof(VkRect2D) * (dyn_state->scissor_count - rect_count));
+        {
+            static const VkRect2D zero_rect = { { 0, 0 }, { 0, 0 } };
+            for (i = rect_count; i < dyn_state->scissor_count; ++i)
+            {
+                if (memcmp(&dyn_state->scissors[i], &zero_rect, sizeof(zero_rect)) != 0)
+                    dyn_state->scissors[i] = zero_rect;
+            }
+        }
         dyn_state->scissor_count = rect_count;
     }
 
@@ -20407,8 +20418,10 @@ static inline void d3d12_command_list_set_descriptor_table_embedded(struct d3d12
      * Since we emit fake VAs, we'll never emit something with MSB set. */
     if (base_descriptor.ptr & (1ull << 63))
     {
+#ifndef VKD3D_NO_TRACE_MESSAGES
         WARN("Corrupt descriptor heap VA table pointer (%016"PRIx64") detected, ignoring.\n",
             base_descriptor.ptr);
+#endif
         return;
     }
 
@@ -20428,8 +20441,10 @@ static inline void d3d12_command_list_set_descriptor_table(struct d3d12_command_
      * Since we emit fake VAs, we'll never emit something with MSB set. */
     if (base_descriptor.ptr & (1ull << 63))
     {
+#ifndef VKD3D_NO_TRACE_MESSAGES
         WARN("Corrupt descriptor heap VA table pointer (%016"PRIx64") detected, ignoring.\n",
             base_descriptor.ptr);
+#endif
         return;
     }
 
@@ -20505,16 +20520,26 @@ static void d3d12_command_list_set_root_constants(struct d3d12_command_list *lis
 {
     const struct d3d12_root_signature *root_signature = bindings->root_signature;
     const struct vkd3d_shader_root_constant *c;
+    const uint8_t *src = data;
     uint32_t *dst;
-    VKD3D_UNUSED unsigned int i;
+    bool changed = false;
+    unsigned int i;
 
     c = root_signature_get_32bit_constants(root_signature, index);
     dst = &bindings->root_constants[c->constant_index + offset];
-    if (count && memcmp(dst, data, count * sizeof(uint32_t)) != 0)
+    for (i = 0; i < count; ++i)
     {
-        memcpy(dst, data, count * sizeof(uint32_t));
-        bindings->root_constant_dirty_mask |= 1ull << index;
+        uint32_t val;
+
+        memcpy(&val, src + i * sizeof(uint32_t), sizeof(val));
+        if (dst[i] != val)
+        {
+            dst[i] = val;
+            changed = true;
+        }
     }
+    if (changed)
+        bindings->root_constant_dirty_mask |= 1ull << index;
 
 #ifdef VKD3D_ENABLE_BREADCRUMBS
     for (i = 0; i < count; i++)
@@ -20819,7 +20844,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
             index_type = VK_INDEX_TYPE_UINT32;
             break;
         default:
+#ifndef VKD3D_NO_TRACE_MESSAGES
             FIXME_ONCE("Invalid index format %#x. This will map to R16_UINT to match observed driver behavior.\n", view->Format);
+#endif
             /* D3D12 debug layer disallows this case, but it doesn't trigger a DEVICE LOST event, so we shouldn't crash and burn. */
             index_type = VK_INDEX_TYPE_UINT16;
             break;
@@ -20835,10 +20862,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
             offset = view->BufferLocation - resource->va;
             size = view->SizeInBytes;
         }
+#ifndef VKD3D_NO_TRACE_MESSAGES
         else
         {
             WARN("Invalid VA lookup.\n");
         }
+#endif
     }
 
     if (buffer != VK_NULL_HANDLE)
@@ -20886,7 +20915,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(d3d12_comman
     if (start_slot >= ARRAY_SIZE(dyn_state->vertex_strides) ||
             view_count > ARRAY_SIZE(dyn_state->vertex_strides) - start_slot)
     {
+#ifndef VKD3D_NO_TRACE_MESSAGES
         WARN("Invalid start slot %u / view count %u.\n", start_slot, view_count);
+#endif
         return;
     }
 
@@ -20915,7 +20946,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(d3d12_comman
             else
             {
                 invalid_va = true;
+#ifndef VKD3D_NO_TRACE_MESSAGES
                 FIXME("Attempting to bind a VBO VA that does not exist, binding NULL VA ...\n");
+#endif
             }
         }
         else
@@ -28599,7 +28632,9 @@ static VkFragmentShadingRateCombinerOpKHR vk_shading_rate_combiner_from_d3d12(D3
             /* Undocumented log space */
             return VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MUL_KHR;
         default:
+#ifndef VKD3D_NO_TRACE_MESSAGES
             ERR("Unhandled shading rate combiner %u.\n", combiner);
+#endif
             /* Default to passthrough for unknown */
             return VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
     }
@@ -28613,7 +28648,9 @@ static uint32_t vk_fragment_size_from_d3d12(D3D12_AXIS_SHADING_RATE axis_rate)
         case D3D12_AXIS_SHADING_RATE_2X: return 2;
         case D3D12_AXIS_SHADING_RATE_4X: return 4;
         default:
+#ifndef VKD3D_NO_TRACE_MESSAGES
             ERR("Unhandled axis shading rate %u.\n", axis_rate);
+#endif
             return 1;
     }
 }

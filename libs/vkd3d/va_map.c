@@ -159,14 +159,45 @@ void vkd3d_va_map_insert(struct vkd3d_va_map *va_map, struct vkd3d_unique_resour
 
         if (!vkd3d_va_map_find_small_entry(va_map, resource->va, &index))
         {
-            vkd3d_array_reserve((void**)&va_map->small_entries, &va_map->small_entries_size,
-                    va_map->small_entries_count + 1, sizeof(*va_map->small_entries));
+            struct vkd3d_unique_resource **old_entries = NULL;
 
-            memmove(&va_map->small_entries[index + 1], &va_map->small_entries[index],
-                    sizeof(*va_map->small_entries) * (va_map->small_entries_count - index));
+            if (va_map->small_entries_count + 1 > va_map->small_entries_size)
+            {
+                size_t new_size = max(va_map->small_entries_size * 2, (size_t)16);
+                struct vkd3d_unique_resource **new_entries;
 
-            va_map->small_entries[index] = resource;
-            va_map->small_entries_count += 1;
+                while (new_size < va_map->small_entries_count + 1)
+                    new_size *= 2;
+
+                new_entries = vkd3d_malloc(new_size * sizeof(*new_entries));
+                if (new_entries)
+                {
+                    spinlock_acquire(&va_map->small_entries_lock);
+                    if (index)
+                        memcpy(new_entries, va_map->small_entries, index * sizeof(*new_entries));
+                    new_entries[index] = resource;
+                    if (va_map->small_entries_count > index)
+                    {
+                        memcpy(&new_entries[index + 1], &va_map->small_entries[index],
+                                (va_map->small_entries_count - index) * sizeof(*new_entries));
+                    }
+                    old_entries = va_map->small_entries;
+                    va_map->small_entries = new_entries;
+                    va_map->small_entries_size = new_size;
+                    va_map->small_entries_count += 1;
+                    spinlock_release(&va_map->small_entries_lock);
+                    vkd3d_free(old_entries);
+                }
+            }
+            else
+            {
+                spinlock_acquire(&va_map->small_entries_lock);
+                memmove(&va_map->small_entries[index + 1], &va_map->small_entries[index],
+                        sizeof(*va_map->small_entries) * (va_map->small_entries_count - index));
+                va_map->small_entries[index] = resource;
+                va_map->small_entries_count += 1;
+                spinlock_release(&va_map->small_entries_lock);
+            }
         }
 
         pthread_mutex_unlock(&va_map->mutex);
@@ -209,17 +240,19 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
 
         if (vkd3d_va_map_find_small_entry(va_map, resource->va, &index) == resource)
         {
+            spinlock_acquire(&va_map->small_entries_lock);
             va_map->small_entries_count -= 1;
 
             memmove(&va_map->small_entries[index], &va_map->small_entries[index + 1],
                     sizeof(*va_map->small_entries) * (va_map->small_entries_count - index));
+            spinlock_release(&va_map->small_entries_lock);
         }
 
         pthread_mutex_unlock(&va_map->mutex);
     }
 }
 
-static struct vkd3d_unique_resource *vkd3d_va_map_deref_mutable(struct vkd3d_va_map *va_map, VkDeviceAddress va)
+static inline struct vkd3d_unique_resource *vkd3d_va_map_deref_mutable(struct vkd3d_va_map *va_map, VkDeviceAddress va)
 {
     struct vkd3d_va_block *block = va < VKD3D_SYNTHETIC_VA_BASE
             ? vkd3d_va_map_find_block(va_map, va) : NULL;
@@ -235,9 +268,9 @@ static struct vkd3d_unique_resource *vkd3d_va_map_deref_mutable(struct vkd3d_va_
 
     if (!resource)
     {
-        pthread_mutex_lock(&va_map->mutex);
+        spinlock_acquire(&va_map->small_entries_lock);
         resource = vkd3d_va_map_find_small_entry(va_map, va, NULL);
-        pthread_mutex_unlock(&va_map->mutex);
+        spinlock_release(&va_map->small_entries_lock);
     }
 
     return resource;
@@ -392,6 +425,7 @@ void vkd3d_va_map_init(struct vkd3d_va_map *va_map)
 {
     memset(va_map, 0, sizeof(*va_map));
     pthread_mutex_init(&va_map->mutex, NULL);
+    spinlock_init(&va_map->small_entries_lock);
 }
 
 void vkd3d_va_map_cleanup(struct vkd3d_va_map *va_map)
