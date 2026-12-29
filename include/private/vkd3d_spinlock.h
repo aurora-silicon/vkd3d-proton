@@ -32,6 +32,10 @@ static inline void vkd3d_pause(void)
 {
 #ifdef __SSE2__
     _mm_pause();
+#elif (defined(__aarch64__) || defined(__arm64ec__)) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(_M_ARM64) || defined(_M_ARM64EC)
+    __yield();
 #endif
 }
 

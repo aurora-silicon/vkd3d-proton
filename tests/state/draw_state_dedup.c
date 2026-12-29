@@ -866,6 +866,7 @@ static void test_root_push_ranges(bool heap)
     b->descriptor_tables[1] = 8;
     b->descriptor_tables[4] = 9;
     memcpy(&b->root_descriptors[2].info.va, expected, sizeof(VkDeviceAddress));
+    b->root_descriptor_active_mask = rs.root_descriptor_raw_va_mask;
     memcpy(&b->root_constants[2], &expected[2], 5 * sizeof(uint32_t));
 
     /* All combinations of the raw VA, three constant blocks and the tables.

@@ -166,6 +166,7 @@ struct vkd3d_va_map
 {
     pthread_mutex_t mutex;
     spinlock_t small_entries_lock;
+    uint32_t small_entries_count_atomic;
     struct vkd3d_unique_resource **small_entries;
     size_t small_entries_size;
     size_t small_entries_count;

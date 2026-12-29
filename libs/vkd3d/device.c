@@ -3811,7 +3811,7 @@ HRESULT d3d12_device_get_scratch_buffer(struct d3d12_device *device, enum vkd3d_
         return d3d12_device_create_scratch_buffer(device, kind, min_size, memory_types, scratch);
     }
 
-    pthread_mutex_lock(&device->mutex);
+    spinlock_acquire(&pool->lock);
 
     for (i = pool->scratch_buffer_count; i; i--)
     {
@@ -3823,12 +3823,12 @@ HRESULT d3d12_device_get_scratch_buffer(struct d3d12_device *device, enum vkd3d_
             *scratch = *candidate;
             scratch->offset = 0;
             pool->scratch_buffers[i - 1] = pool->scratch_buffers[--pool->scratch_buffer_count];
-            pthread_mutex_unlock(&device->mutex);
+            spinlock_release(&pool->lock);
             return S_OK;
         }
     }
 
-    pthread_mutex_unlock(&device->mutex);
+    spinlock_release(&pool->lock);
     return d3d12_device_create_scratch_buffer(device, kind, pool->block_size, memory_types, scratch);
 }
 
@@ -3836,7 +3836,9 @@ void d3d12_device_return_scratch_buffer(struct d3d12_device *device, enum vkd3d_
         const struct vkd3d_scratch_buffer *scratch)
 {
     struct d3d12_device_scratch_pool *pool = &device->scratch_pools[kind];
-    pthread_mutex_lock(&device->mutex);
+    unsigned int warn_hwm = 0;
+
+    spinlock_acquire(&pool->lock);
 
     if (scratch->allocation.resource.size == pool->block_size &&
             pool->scratch_buffer_count < pool->scratch_buffer_size)
@@ -3848,16 +3850,18 @@ void d3d12_device_return_scratch_buffer(struct d3d12_device *device, enum vkd3d_
 
             /* Warn if we're starting to fill up. Potential performance issue afoot. */
             if (pool->high_water_mark > pool->scratch_buffer_size / 2)
-            {
-                WARN("New high water mark: %u scratch buffers in flight for kind %u (%"PRIu64" bytes).\n",
-                        pool->high_water_mark, kind, pool->high_water_mark * pool->block_size);
-            }
+                warn_hwm = pool->high_water_mark;
         }
-        pthread_mutex_unlock(&device->mutex);
+        spinlock_release(&pool->lock);
+        if (VKD3D_EXPECT_FALSE(warn_hwm))
+        {
+            WARN("New high water mark: %u scratch buffers in flight for kind %u (%"PRIu64" bytes).\n",
+                    warn_hwm, kind, warn_hwm * pool->block_size);
+        }
     }
     else
     {
-        pthread_mutex_unlock(&device->mutex);
+        spinlock_release(&pool->lock);
         d3d12_device_destroy_scratch_buffer(device, scratch);
         WARN("Too many scratch buffers in flight, cannot recycle kind %u.\n", kind);
     }
@@ -6306,6 +6310,13 @@ static inline void d3d12_device_copy_descriptors(struct d3d12_device *device,
             return;
         }
     }
+
+    if (descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            !d3d12_device_use_embedded_mutable_descriptors(device) &&
+            d3d12_desc_copy_descriptors_split_128(device,
+                    dst_descriptor_range_count, dst_descriptor_range_offsets, dst_descriptor_range_sizes,
+                    src_descriptor_range_count, src_descriptor_range_offsets, src_descriptor_range_sizes))
+        return;
 #endif
 
     dst_range_idx = dst_idx = 0;
@@ -6633,7 +6644,7 @@ static inline void d3d12_device_copy_descriptors_simple_descriptor_buffer_128_sp
 
         if (VKD3D_EXPECT_TRUE(descriptor_count == 1))
         {
-            vkd3d_memcpy_aligned_cached(dst_set0, src_set0, 128);
+            vkd3d_memcpy_aligned_128_cached(dst_set0, src_set0);
             if (raw_stride == 16)
                 vkd3d_memcpy_aligned_16_cached(dst_set1, src_set1);
             else
@@ -6661,7 +6672,12 @@ static inline void d3d12_device_copy_descriptors_simple_descriptor_buffer_128_sp
 
         if (VKD3D_EXPECT_TRUE(descriptor_count == 1))
         {
-            vkd3d_memcpy_aligned_cached(dst_sampler, src_sampler, sampler_stride);
+            if (sampler_stride == 64)
+                vkd3d_memcpy_aligned_64_cached(dst_sampler, src_sampler);
+            else if (sampler_stride == 128)
+                vkd3d_memcpy_aligned_128_cached(dst_sampler, src_sampler);
+            else
+                vkd3d_memcpy_aligned_cached(dst_sampler, src_sampler, sampler_stride);
             *dst.view = *src.view;
             *dst.types = *src.types;
         }
@@ -10893,6 +10909,7 @@ static void vkd3d_scratch_pool_init(struct d3d12_device *device)
 
     for (i = 0; i < VKD3D_SCRATCH_POOL_KIND_COUNT; i++)
     {
+        spinlock_init(&device->scratch_pools[i].lock);
         device->scratch_pools[i].block_size = VKD3D_SCRATCH_BUFFER_SIZE_DEFAULT;
         device->scratch_pools[i].scratch_buffer_size = VKD3D_SCRATCH_BUFFER_COUNT_DEFAULT;
     }

@@ -299,6 +299,7 @@ struct vkd3d_fence_worker
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     bool should_exit;
+    bool worker_waiting;
 
     uint32_t pending_fence_callbacks;
     uint32_t enqueued_fence_count;
@@ -402,6 +403,8 @@ struct vkd3d_va_map
 
     pthread_mutex_t mutex;
     spinlock_t small_entries_lock;
+
+    uint32_t small_entries_count_atomic;
 
     struct vkd3d_unique_resource **small_entries;
     size_t small_entries_size;
@@ -1587,6 +1590,11 @@ void d3d12_desc_gather(struct d3d12_device *device, D3D12_CPU_DESCRIPTOR_HANDLE 
         D3D12_DESCRIPTOR_HEAP_TYPE heap_type);
 void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst,
         vkd3d_cpu_descriptor_va_t src, struct d3d12_device *device);
+bool d3d12_desc_copy_descriptors_split_128(struct d3d12_device *device,
+        UINT dst_descriptor_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst_descriptor_range_offsets,
+        const UINT *dst_descriptor_range_sizes,
+        UINT src_descriptor_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *src_descriptor_range_offsets,
+        const UINT *src_descriptor_range_sizes);
 
 void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t descriptor,
         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc);
@@ -4159,6 +4167,8 @@ struct d3d12_command_queue_submission_signal
     UINT64 value;
 };
 
+#define VKD3D_INLINE_EXEC_CMD_COUNT 4
+
 struct d3d12_command_queue_submission_execute
 {
     VkCommandBufferSubmitInfo *cmd;
@@ -4183,6 +4193,11 @@ struct d3d12_command_queue_submission_execute
     struct vkd3d_queue_timeline_trace_cookie timeline_cookie;
 
     bool debug_capture;
+    bool cmd_is_inline;
+    bool has_cmd_continues;
+    VkCommandBufferSubmitInfo inline_cmd[VKD3D_INLINE_EXEC_CMD_COUNT];
+    uint32_t inline_cmd_cost[VKD3D_INLINE_EXEC_CMD_COUNT];
+    uint8_t inline_cmd_continues[VKD3D_INLINE_EXEC_CMD_COUNT];
 };
 
 struct d3d12_command_queue_submission_bind_sparse
@@ -4300,8 +4315,10 @@ struct d3d12_command_queue
     pthread_t submission_thread;
 
     struct d3d12_command_queue_submission *submissions;
+    size_t submissions_head;
     size_t submissions_count;
     size_t submissions_size;
+    bool submission_worker_waiting;
     uint64_t drain_count;
     uint64_t queue_drain_count;
 
@@ -5979,6 +5996,7 @@ typedef ID3DLowLatencyDevice d3d_low_latency_device_iface;
 
 struct d3d12_device_scratch_pool
 {
+    spinlock_t lock;
     struct vkd3d_scratch_buffer scratch_buffers[VKD3D_MAX_SCRATCH_BUFFER_COUNT];
     size_t scratch_buffer_count;
     size_t scratch_buffer_size;
