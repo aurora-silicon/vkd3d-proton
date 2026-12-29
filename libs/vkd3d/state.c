@@ -5216,7 +5216,9 @@ enum VkPrimitiveTopology vk_topology_from_d3d12_topology(D3D12_PRIMITIVE_TOPOLOG
         case D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST:
             return VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
         default:
+#ifndef VKD3D_NO_TRACE_MESSAGES
             FIXME("Unhandled primitive topology %#x.\n", topology);
+#endif
             return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
     }
 }

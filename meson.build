@@ -54,6 +54,10 @@ if not enable_trace
   add_project_arguments('-DVKD3D_NO_TRACE_MESSAGES', language : 'c')
 endif
 
+if not vkd3d_debug
+  add_project_arguments('-DNDEBUG', language : ['c', 'cpp'])
+endif
+
 enable_breadcrumbs = enable_trace
 if enable_breadcrumbs
   add_project_arguments('-DVKD3D_ENABLE_BREADCRUMBS', language : 'c')

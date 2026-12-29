@@ -63,9 +63,15 @@ static inline size_t align(size_t addr, size_t alignment)
  * This is not relevant anymore. */
 # define VKD3D_PRINTF_FUNC(fmt, args) __attribute__((format(gnu_printf, fmt, args)))
 # define VKD3D_UNUSED __attribute__((unused))
+# define VKD3D_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+# define VKD3D_PRINTF_FUNC(fmt, args)
+# define VKD3D_UNUSED
+# define VKD3D_NOINLINE __declspec(noinline)
 #else
 # define VKD3D_PRINTF_FUNC(fmt, args)
 # define VKD3D_UNUSED
+# define VKD3D_NOINLINE
 #endif  /* __GNUC__ */
 
 #if __has_attribute(__counted_by__)
