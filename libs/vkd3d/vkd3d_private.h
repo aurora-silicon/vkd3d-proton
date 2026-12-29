@@ -3741,11 +3741,19 @@ struct vkd3d_dgc_batch_draw
     VkDeviceSize preprocess_size;
 };
 
+struct vkd3d_dgc_saved_state
+{
+    struct vkd3d_pipeline_bindings graphics_bindings;
+    struct vkd3d_dynamic_state dynamic_state;
+    struct vkd3d_index_buffer index_buffer;
+};
+
 struct vkd3d_dgc_batch
 {
     struct vkd3d_dgc_batch_draw *draws;
     size_t draws_size;
     size_t draws_count;
+    struct vkd3d_dgc_saved_state *saved_state;
 };
 
 struct d3d12_command_list
@@ -3894,6 +3902,9 @@ struct d3d12_command_list
     unsigned int breadcrumb_context_index;
 #endif
 
+    struct d3d12_command_list_barrier_batch *barrier_batch_scratch;
+    bool barrier_batch_in_use;
+
 #ifdef VKD3D_ENABLE_PROFILING
     struct
     {
@@ -3933,7 +3944,12 @@ void d3d12_command_list_invalidate_root_parameters(struct d3d12_command_list *li
         struct vkd3d_pipeline_bindings *sibling_push_domain);
 void d3d12_command_list_invalidate_descriptor_heap(struct d3d12_command_list *list);
 void d3d12_command_list_update_global_descriptor_heap(struct d3d12_command_list *list);
-void d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list);
+VKD3D_NOINLINE void d3d12_command_list_flush_dgc_batch_slow(struct d3d12_command_list *list);
+static inline void d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list)
+{
+    if (VKD3D_EXPECT_FALSE(list->dgc_batch.draws_count))
+        d3d12_command_list_flush_dgc_batch_slow(list);
+}
 void d3d12_command_list_meta_push_data(struct d3d12_command_list *list,
         VkCommandBuffer vk_command_buffer,
         VkPipelineLayout vk_pipeline_layout, VkShaderStageFlags stages,
