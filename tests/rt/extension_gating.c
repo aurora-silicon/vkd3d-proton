@@ -35,8 +35,11 @@ typedef enum VkDriverId
 {
     VK_DRIVER_ID_NVIDIA_PROPRIETARY = 4,
     VK_DRIVER_ID_MESA_RADV = 3,
+    VK_DRIVER_ID_MESA_HONEYKRISP = 26,
     VK_DRIVER_ID_AURORA_BOREALIS = 35,
 } VkDriverId;
+
+#define VKD3D_DRIVER_ID_AURORA_BOREALIS ((uint32_t)VK_DRIVER_ID_AURORA_BOREALIS)
 
 typedef enum VkShaderFloatControlsIndependence
 {
@@ -163,6 +166,7 @@ typedef struct VkPhysicalDeviceVulkan12Features
 typedef struct VkPhysicalDeviceVulkan12Properties
 {
     VkDriverId driverID;
+    char driverName[256];
     VkShaderFloatControlsIndependence denormBehaviorIndependence;
     VkBool32 shaderDenormFlushToZeroFloat32;
     VkBool32 shaderDenormPreserveFloat32;
@@ -347,7 +351,7 @@ static void test_non_nvidia_without_sm69_prunes_both(void)
     struct vkd3d_device_create_info create_info = { 0 };
     VkBuildAccelerationStructureFlagsKHR vk_flags;
 
-    init_sm68_device(&dev, VKD3D_VENDOR_ID_APPLE, VK_DRIVER_ID_AURORA_BOREALIS);
+    init_sm68_device(&dev, VKD3D_VENDOR_ID_AMD, VK_DRIVER_ID_MESA_RADV);
     assert(vkd3d_physical_device_max_shader_model(&dev.device_info, false) == D3D_SHADER_MODEL_6_8);
 
     vkd3d_prune_unused_rt_extensions(&dev.device_info, &dev.vk_info, &create_info, NULL, false, (D3D_SHADER_MODEL)0);
@@ -371,6 +375,45 @@ static void test_non_nvidia_without_sm69_prunes_both(void)
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DATA_ACCESS_SM_6_10_PREVIEW);
     assert((vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0);
     assert((vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR) == 0);
+}
+
+static void test_borealis_without_sm69_keeps_posfetch_prunes_ser(void)
+{
+    struct d3d12_device dev;
+    struct vkd3d_device_create_info create_info = { 0 };
+    VkBuildAccelerationStructureFlagsKHR vk_flags;
+
+    init_sm68_device(&dev, VKD3D_VENDOR_ID_APPLE, VK_DRIVER_ID_AURORA_BOREALIS);
+    assert(vkd3d_physical_device_max_shader_model(&dev.device_info, false) == D3D_SHADER_MODEL_6_8);
+
+    vkd3d_prune_unused_rt_extensions(&dev.device_info, &dev.vk_info, &create_info, NULL, false, (D3D_SHADER_MODEL)0);
+
+    assert(dev.vk_info.KHR_ray_tracing_position_fetch);
+    assert(dev.device_info.ray_tracing_position_fetch_features.rayTracingPositionFetch == VK_TRUE);
+    assert(pnext_contains(&dev.device_info.features2,
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR));
+
+    assert(!dev.vk_info.EXT_ray_tracing_invocation_reorder);
+    assert(!dev.device_info.invocation_reorder_features.rayTracingInvocationReorder);
+    assert(!pnext_contains(&dev.device_info.features2,
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT));
+
+    /* Surrounding structs in features2.pNext must remain intact. */
+    assert(pnext_contains(&dev.device_info.features2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES));
+    assert(pnext_contains(&dev.device_info.features2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES));
+
+    vk_flags = d3d12_build_flags_to_vk(&dev,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DATA_ACCESS_SM_6_10_PREVIEW);
+    assert((vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0);
+    assert((vk_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR) != 0);
+
+    /* Borealis reporting VK_DRIVER_ID_MESA_HONEYKRISP with driverName="Borealis" also keeps posfetch. */
+    init_sm68_device(&dev, VKD3D_VENDOR_ID_APPLE, VK_DRIVER_ID_MESA_HONEYKRISP);
+    strcpy(dev.device_info.vulkan_1_2_properties.driverName, "Borealis");
+    vkd3d_prune_unused_rt_extensions(&dev.device_info, &dev.vk_info, &create_info, NULL, false, (D3D_SHADER_MODEL)0);
+    assert(dev.vk_info.KHR_ray_tracing_position_fetch);
+    assert(!dev.vk_info.EXT_ray_tracing_invocation_reorder);
 }
 
 static void test_nvidia_with_sm69_keeps_both(void)
@@ -449,9 +492,15 @@ static void test_shader_model_overrides(void)
     assert(vkd3d_parse_shader_model_override("invalid") == (D3D_SHADER_MODEL)0);
 
     /* VKD3D_SHADER_MODEL=6_9 preserves EXT_ray_tracing_invocation_reorder even without OMM/long_vector. */
-    init_sm68_device(&dev, VKD3D_VENDOR_ID_APPLE, VK_DRIVER_ID_AURORA_BOREALIS);
+    init_sm68_device(&dev, VKD3D_VENDOR_ID_AMD, VK_DRIVER_ID_MESA_RADV);
     vkd3d_prune_unused_rt_extensions(&dev.device_info, &dev.vk_info, &create_info, NULL, false, D3D_SHADER_MODEL_6_9);
     assert(!dev.vk_info.KHR_ray_tracing_position_fetch);
+    assert(dev.vk_info.EXT_ray_tracing_invocation_reorder);
+    assert(dev.device_info.invocation_reorder_features.rayTracingInvocationReorder == VK_TRUE);
+
+    init_sm68_device(&dev, VKD3D_VENDOR_ID_APPLE, VK_DRIVER_ID_AURORA_BOREALIS);
+    vkd3d_prune_unused_rt_extensions(&dev.device_info, &dev.vk_info, &create_info, NULL, false, D3D_SHADER_MODEL_6_9);
+    assert(dev.vk_info.KHR_ray_tracing_position_fetch);
     assert(dev.vk_info.EXT_ray_tracing_invocation_reorder);
     assert(dev.device_info.invocation_reorder_features.rayTracingInvocationReorder == VK_TRUE);
 
@@ -498,13 +547,13 @@ static void test_explicit_user_extension_requests_preserved(void)
         .optional_device_extension_count = 1,
     };
 
-    init_sm68_device(&dev, VKD3D_VENDOR_ID_APPLE, VK_DRIVER_ID_AURORA_BOREALIS);
+    init_sm68_device(&dev, VKD3D_VENDOR_ID_AMD, VK_DRIVER_ID_MESA_RADV);
     vkd3d_prune_unused_rt_extensions(&dev.device_info, &dev.vk_info, &create_info,
             opt_supported_true, false, (D3D_SHADER_MODEL)0);
     assert(dev.vk_info.KHR_ray_tracing_position_fetch);
     assert(dev.vk_info.EXT_ray_tracing_invocation_reorder);
 
-    init_sm68_device(&dev, VKD3D_VENDOR_ID_APPLE, VK_DRIVER_ID_AURORA_BOREALIS);
+    init_sm68_device(&dev, VKD3D_VENDOR_ID_AMD, VK_DRIVER_ID_MESA_RADV);
     vkd3d_prune_unused_rt_extensions(&dev.device_info, &dev.vk_info, &create_info,
             opt_supported_false, false, (D3D_SHADER_MODEL)0);
     assert(dev.vk_info.KHR_ray_tracing_position_fetch);
@@ -536,6 +585,7 @@ static void test_shader_model_tiers(void)
 int main(void)
 {
     test_non_nvidia_without_sm69_prunes_both();
+    test_borealis_without_sm69_keeps_posfetch_prunes_ser();
     test_nvidia_with_sm69_keeps_both();
     test_nvidia_without_sm69_keeps_posfetch_prunes_ser();
     test_non_nvidia_with_sm69_keeps_ser_prunes_posfetch();
