@@ -392,6 +392,7 @@ enum
     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT = 1ULL << 7,
     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT = 1ULL << 8,
     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT = 1ULL << 9,
+    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT = 1ULL << 2,
     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT = 1ULL << 10,
     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT = 1ULL << 11,
     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT = 1ULL << 12,
@@ -1952,9 +1953,27 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
 
     /* 1c. Buffer ALL_SHADER_RESOURCE -> UAV (allow_war_dst_chain == true):
      * - Drops inactive PRE_RAST from src (keeps FRAG | COMPUTE)
-     * - Flushes pre-existing pending_uav_dst for FRAGMENT before deferring!
+     * - Emitted pending_uav_dst (not in unemitted) does NOT flush mid-burst when src includes COMPUTE;
+     *   unemitted pending_uav_dst for FRAGMENT DOES flush before deferring!
      * - Narrows dst to COMPUTE and defers PRE_RAST | FRAG into pending_uav_dst! */
     list.cmd.deferred_uav_dst_stages = gfx_stages;
+    list.cmd.pending_uav_dst_unemitted_stages = 0;
+    list.cmd.flushed_uav_dst_stages = 0;
+    src_s = all_shader_stages;
+    src_a = VK_ACCESS_2_SHADER_READ_BIT;
+    dst_s = all_shader_stages;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, true, true, false, true, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+    assert(src_a == 0);
+    assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.flushed_uav_dst_stages == 0);
+    assert(list.cmd.deferred_uav_dst_stages == gfx_stages);
+
+    list.cmd.pending_uav_dst_unemitted_stages = gfx_stages;
     list.cmd.flushed_uav_dst_stages = 0;
     src_s = all_shader_stages;
     src_a = VK_ACCESS_2_SHADER_READ_BIT;
@@ -1969,6 +1988,7 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     assert(list.cmd.flushed_uav_dst_stages == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
     assert(list.cmd.deferred_uav_dst_stages == gfx_stages);
+    list.cmd.pending_uav_dst_unemitted_stages = 0;
 
     /* 1d. After barrier_batch_end clears FRAGMENT via Buf1(FRAG|CS -> CS), Buf2(ALL_SHADER_RESOURCE -> UAV)
      * narrows BOTH src and dst to COMPUTE! */

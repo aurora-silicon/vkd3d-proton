@@ -18973,6 +18973,27 @@ static void d3d12_command_list_add_aliasing_barrier(struct d3d12_command_list *l
             alias_dst_stages, alias_dst_access);
 }
 
+static VkPipelineStageFlags2 d3d12_command_list_barrier_pending_uav_flush_stages(
+        const struct d3d12_command_list *list, VkPipelineStageFlags2 barrier_src_stages)
+{
+    /* When a barrier's srcStageMask already includes COMPUTE_SHADER_BIT, any
+     * deferred non-compute stage S that was accompanied by an emitted
+     * COMPUTE -> COMPUTE barrier (not in pending_uav_dst_unemitted_stages) has
+     * had zero S commands execute since deferral and already chains with this
+     * barrier through COMPUTE_SHADER_BIT. Only unemitted deferrals (and any
+     * pending_rtas_war_src_stages) need flushing before this barrier. */
+    if (barrier_src_stages & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+    {
+        VkPipelineStageFlags2 unemitted = list->cmd.pending_uav_dst_unemitted_stages;
+        if (list->cmd.pending_rtas_war_src_stages)
+            unemitted |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
+        return vk_deferred_uav_expand_stages(barrier_src_stages) & unemitted;
+    }
+
+    return barrier_src_stages;
+}
+
 static bool d3d12_command_list_has_pending_uav_dst_overlap(const struct d3d12_command_list *list,
         VkPipelineStageFlags2 needed_dst_stages)
 {
@@ -19404,7 +19425,8 @@ static bool d3d12_command_list_narrow_compute_burst_barrier(struct d3d12_command
             if (*dst_stages & ~VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
             {
                 if (*src_stages != VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
-                    d3d12_command_list_flush_pending_uav_dst_to_batch(list, batch, *src_stages);
+                    d3d12_command_list_flush_pending_uav_dst_to_batch(list, batch,
+                            d3d12_command_list_barrier_pending_uav_flush_stages(list, *src_stages));
                 d3d12_command_list_defer_uav_dst_stages(list, stripped_src_access,
                         *dst_stages & ~VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         *dst_access, true);
@@ -20055,10 +20077,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
 
                     if (vk_transition.srcStageMask || vk_transition.dstStageMask || !same_layout)
                     {
-                        if (d3d12_command_list_has_pending_uav_dst_overlap(list, vk_transition.srcStageMask))
+                        VkPipelineStageFlags2 flush_stages =
+                                d3d12_command_list_barrier_pending_uav_flush_stages(list,
+                                        vk_transition.srcStageMask);
+                        if (d3d12_command_list_has_pending_uav_dst_overlap(list, flush_stages))
                         {
                             d3d12_command_list_barrier_batch_end(list, batch);
-                            d3d12_command_list_flush_pending_uav_dst_barrier(list, vk_transition.srcStageMask);
+                            d3d12_command_list_flush_pending_uav_dst_barrier(list, flush_stages);
                         }
 
                         d3d12_command_list_barrier_batch_add_layout_transition(list, batch, &vk_transition);
@@ -20086,7 +20111,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                             &transition_dst_stage_mask, &transition_dst_access);
 
                     if (!dst_narrowed)
-                        d3d12_command_list_flush_pending_uav_dst_to_batch(list, batch, transition_src_stage_mask);
+                        d3d12_command_list_flush_pending_uav_dst_to_batch(list, batch,
+                                d3d12_command_list_barrier_pending_uav_flush_stages(list,
+                                        transition_src_stage_mask));
 
                     /* Decouple AS_BUILD (+ AS_READ/WRITE) from graphics/shader destination stages on
                      * non-RTAS buffers (same as UAV barriers) so AS access bits do not block
@@ -29941,7 +29968,8 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
     {
         d3d12_command_list_subsume_pending_uav_dst_barrier(list,
                 src_stages, src_access, dst_stages, dst_access);
-        d3d12_command_list_flush_pending_uav_dst_to_batch(list, batch, src_stages);
+        d3d12_command_list_flush_pending_uav_dst_to_batch(list, batch,
+                d3d12_command_list_barrier_pending_uav_flush_stages(list, src_stages));
     }
 
     d3d12_command_list_barrier_batch_add_global_transition(list, batch,
@@ -30123,7 +30151,8 @@ static void d3d12_command_list_process_enhanced_barrier_buffer(struct d3d12_comm
             (uint64_t)(uintptr_t)resource->res.vk_buffer,
             &src_stages, &src_access, &dst_stages, &dst_access))
     {
-        d3d12_command_list_flush_pending_uav_dst_to_batch(list, batch, src_stages);
+        d3d12_command_list_flush_pending_uav_dst_to_batch(list, batch,
+                d3d12_command_list_barrier_pending_uav_flush_stages(list, src_stages));
     }
 
     if (!d3d12_resource_is_acceleration_structure(resource) &&
@@ -30347,10 +30376,13 @@ static void d3d12_command_list_process_enhanced_barrier_texture(struct d3d12_com
         if (!same_layout || vk_transition.dstStageMask ||
                 vk_transition.dstAccessMask || vk_transition.srcAccessMask)
         {
-            if (d3d12_command_list_has_pending_uav_dst_overlap(list, vk_transition.srcStageMask))
+            VkPipelineStageFlags2 flush_stages =
+                    d3d12_command_list_barrier_pending_uav_flush_stages(list,
+                            vk_transition.srcStageMask);
+            if (d3d12_command_list_has_pending_uav_dst_overlap(list, flush_stages))
             {
                 d3d12_command_list_barrier_batch_end(list, batch);
-                d3d12_command_list_flush_pending_uav_dst_barrier(list, vk_transition.srcStageMask);
+                d3d12_command_list_flush_pending_uav_dst_barrier(list, flush_stages);
             }
 
             d3d12_command_list_barrier_batch_add_layout_transition(list, batch, &vk_transition);

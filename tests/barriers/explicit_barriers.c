@@ -3625,6 +3625,22 @@ static void test_copy_and_draw_indirect_war_narrowing(void)
             VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
             &src_s, &src_a, &dst_s, &dst_a);
     assert(src_s == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+
+    /* 8. Emitted COPY deferral (not in pending_uav_dst_unemitted_stages) does NOT trigger a
+     *    mid-burst flush when a subsequent barrier's srcStageMask already includes COMPUTE,
+     *    whereas an unemitted COPY deferral or a COPY-only barrier (no COMPUTE) DOES flush. */
+    cl.cmd.pending_uav_dst_stages = VK_PIPELINE_STAGE_2_COPY_BIT;
+    cl.cmd.pending_uav_dst_unemitted_stages = 0;
+    cl.cmd.pending_rtas_war_src_stages = 0;
+    assert(d3d12_command_list_barrier_pending_uav_flush_stages(&cl,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT) == 0);
+    assert(d3d12_command_list_barrier_pending_uav_flush_stages(&cl,
+            VK_PIPELINE_STAGE_2_COPY_BIT) == VK_PIPELINE_STAGE_2_COPY_BIT);
+
+    cl.cmd.pending_uav_dst_unemitted_stages = VK_PIPELINE_STAGE_2_COPY_BIT;
+    assert(d3d12_command_list_barrier_pending_uav_flush_stages(&cl,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT) ==
+            VK_PIPELINE_STAGE_2_COPY_BIT);
 }
 
 int main(void)
