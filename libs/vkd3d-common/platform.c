@@ -518,6 +518,23 @@ void vkd3d_set_thread_latency_critical(void)
         INFO("Could not mark internal threads latency-critical, errno %d.\n", errno);
 }
 
+#elif defined(_WIN32)
+
+void vkd3d_set_thread_latency_critical(void)
+{
+    static uint32_t reported;
+
+    /* Windows PE builds (including Wine/Proton) cannot issue Linux sched_setattr()
+     * directly. Raising priority to ABOVE_NORMAL keeps bursty submission and fence
+     * threads off efficiency cores on heterogeneous CPUs. */
+    if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL))
+        return;
+
+    if (!vkd3d_atomic_uint32_exchange_explicit(&reported, 1, vkd3d_memory_order_relaxed))
+        INFO("Could not mark internal threads latency-critical, error %lu.\n",
+                (unsigned long)GetLastError());
+}
+
 #else
 
 void vkd3d_set_thread_latency_critical(void)

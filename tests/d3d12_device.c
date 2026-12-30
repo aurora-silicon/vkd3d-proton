@@ -169,6 +169,12 @@ void test_check_feature_support(void)
             else if (properties.driverID == VK_DRIVER_ID_MESA_RADV
                     || properties.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
                 ok(!architecture.TileBasedRenderer, "Unexpected tile-based renderer on %s.\n", properties.driverName);
+
+            if (!strcmp(properties.driverName, "Borealis") || properties.driverID == VK_DRIVER_ID_MESA_HONEYKRISP)
+            {
+                ok(architecture.UMA, "Expected UMA on %s.\n", properties.driverName);
+                ok(architecture.CacheCoherentUMA, "Expected cache-coherent UMA on %s.\n", properties.driverName);
+            }
         }
     }
 #endif

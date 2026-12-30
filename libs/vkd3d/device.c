@@ -4563,23 +4563,50 @@ done:
 
 bool d3d12_device_is_uma(struct d3d12_device *device, bool *coherent)
 {
+    const VkPhysicalDeviceMemoryProperties *memory_properties = &device->memory_properties;
+    uint32_t active_heap_mask = 0;
+    uint32_t host_visible_heap_mask = 0;
+    bool all_host_visible_coherent = true;
+    bool has_cached_coherent = false;
     unsigned int i;
 
     if (coherent)
-        *coherent = true;
+        *coherent = false;
 
-    for (i = 0; i < device->memory_properties.memoryTypeCount; ++i)
+    for (i = 0; i < memory_properties->memoryTypeCount; ++i)
     {
-		/* Ignore these types. We never use them and they won't be HOST_VISIBLE. */
-		if (device->memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
-			continue;
+        VkMemoryPropertyFlags flags = memory_properties->memoryTypes[i].propertyFlags;
+        uint32_t heap_index = memory_properties->memoryTypes[i].heapIndex;
 
-        if (!(device->memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+        /* Ignore lazily allocated and protected types; we never use them for
+         * general allocations and Vulkan forbids them from being HOST_VISIBLE. */
+        if (flags & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT))
+            continue;
+
+        if (heap_index >= memory_properties->memoryHeapCount || heap_index >= 32)
             return false;
-        if (coherent && !(device->memory_properties.memoryTypes[i].propertyFlags
-                & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-            *coherent = false;
+
+        /* A UMA architecture has no separate non-device-local (host-only) memory pool. */
+        if (!(memory_properties->memoryHeaps[heap_index].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+            return false;
+
+        active_heap_mask |= 1u << heap_index;
+
+        if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+        {
+            host_visible_heap_mask |= 1u << heap_index;
+            if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+                all_host_visible_coherent = false;
+            else if (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+                has_cached_coherent = true;
+        }
     }
+
+    if (!active_heap_mask || active_heap_mask != host_visible_heap_mask)
+        return false;
+
+    if (coherent)
+        *coherent = all_host_visible_coherent && has_cached_coherent;
 
     return true;
 }
