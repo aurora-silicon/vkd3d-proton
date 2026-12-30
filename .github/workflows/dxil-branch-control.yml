@@ -1,0 +1,26 @@
+name: DXIL branch control tests
+
+on:
+  pull_request:
+    paths:
+      - libs/vkd3d-shader/dxil.c
+      - tests/dxil/**
+      - tests/test-dxil-branch-control.py
+      - .github/workflows/dxil-branch-control.yml
+
+permissions:
+  contents: read
+
+jobs:
+  branch-control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - run: python3 tests/test-dxil-branch-control.py -v
+        env:
+          CC: clang
+          CFLAGS: -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all

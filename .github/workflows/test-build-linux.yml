@@ -73,6 +73,7 @@ jobs:
         export CXX="g++"
         meson setup -Denable_tests=True -Denable_extras=True -Dc_args='-Wformat=2 -Wno-format-truncation -Wno-format-nonliteral' --buildtype release build-native-gcc-x64
         ninja -C build-native-gcc-x64
+        VKD3D_BUILD_DIR=build-native-gcc-x64 python3 tests/test-dxil-branch-control.py -v
 
     - name: Build Native Clang x64
       run: |
@@ -80,6 +81,7 @@ jobs:
         export CXX="clang++"
         meson setup -Denable_tests=True -Denable_extras=True --buildtype release build-native-clang-x64
         ninja -C build-native-clang-x64
+        VKD3D_BUILD_DIR=build-native-clang-x64 python3 tests/test-dxil-branch-control.py -v
 
     - name: Show the compiler cache's use
       # The counters are part of the cache: clear them, so that each run shows its own.
