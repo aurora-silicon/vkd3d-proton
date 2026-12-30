@@ -887,6 +887,39 @@ static void d3d12_command_list_mark_graphics_pso_active_stages(struct d3d12_comm
             d3d12_pipeline_state_graphics_has_vertex_input(state));
 }
 
+static void d3d12_command_list_mark_compute_pso_active_stages(struct d3d12_command_list *list,
+        const struct d3d12_pipeline_state *state)
+{
+    uint64_t meta_flags;
+    bool has_uav, has_srv, has_rq;
+
+    if (!state || state->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE ||
+            !state->compute.code.meta.hash)
+    {
+        d3d12_command_list_mark_uav_active_stages(list, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        return;
+    }
+
+    meta_flags = state->compute.code.meta.flags;
+    has_uav = (meta_flags & (VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS |
+            VKD3D_SHADER_META_FLAG_REPLACED)) != VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS;
+    has_rq = !!(meta_flags & (VKD3D_SHADER_META_FLAG_USES_RAY_QUERY |
+            VKD3D_SHADER_META_FLAG_REPLACED));
+    has_srv = has_uav || has_rq ||
+            !(meta_flags & VKD3D_SHADER_META_FLAG_NO_SRV_ACCESS);
+
+    list->cmd.shader_active_stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    if (has_srv)
+        list->cmd.srv_active_stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    if (has_uav)
+    {
+        list->cmd.uav_active_stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        list->cmd.uav_active_rtas_build_stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    }
+    if (has_rq)
+        list->cmd.rtas_trace_active_stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+}
+
 static VkAccessFlags2 vk_shader_view_dst_access(VkPipelineStageFlags2 stages, VkAccessFlags2 access)
 {
     const VkPipelineStageFlags2 compatible_stages =
@@ -13266,7 +13299,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
-    d3d12_command_list_mark_uav_active_stages(list, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    d3d12_command_list_mark_compute_pso_active_stages(list, list->state);
     d3d12_command_list_mark_trailing_barrier(list, VKD3D_TRAILING_BARRIER_COMPUTE, true);
 
     if (!list->predication.fallback_enabled)
@@ -25745,7 +25778,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
 
             d3d12_command_list_flush_pending_uav_dst_barrier(list, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
             list->cmd.shader_active_stages |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
-            d3d12_command_list_mark_uav_active_stages(list, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+            d3d12_command_list_mark_compute_pso_active_stages(list, list->state);
             d3d12_command_list_mark_trailing_barrier(list, VKD3D_TRAILING_BARRIER_COMPUTE, true);
 
             /* Without state changes, we can always just unroll the dispatches.

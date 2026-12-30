@@ -559,9 +559,15 @@ enum
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ = 0x4000,
 };
 
+struct d3d12_compute_pipeline_state
+{
+    struct vkd3d_shader_code code;
+};
+
 struct d3d12_pipeline_state
 {
     struct d3d12_graphics_pipeline_state graphics;
+    struct d3d12_compute_pipeline_state compute;
     enum vkd3d_pipeline_type pipeline_type;
 };
 
@@ -1487,6 +1493,52 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
             VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
             VK_PIPELINE_STAGE_2_COPY_BIT |
             VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT));
+
+    /* 10. Compute PSO metadata tracks UAV, SRV, and RayQuery active stages precisely. */
+    memset(&list, 0, sizeof(list));
+    memset(&pso, 0, sizeof(pso));
+    list.device = &device;
+    list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    pso.pipeline_type = VKD3D_PIPELINE_TYPE_COMPUTE;
+    pso.compute.code.meta.hash = 0x1234;
+    pso.compute.code.meta.flags = 0; /* UAV + SRV, no RayQuery */
+    d3d12_command_list_mark_compute_pso_active_stages(&list, &pso);
+    assert(list.cmd.shader_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.srv_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.uav_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.rtas_trace_active_stages == 0);
+
+    /* Non-UAV, NO_SRV_ACCESS compute PSO marks only shader_active_stages. */
+    memset(&list, 0, sizeof(list));
+    list.device = &device;
+    list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    pso.compute.code.meta.flags = VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS | VKD3D_SHADER_META_FLAG_NO_SRV_ACCESS;
+    d3d12_command_list_mark_compute_pso_active_stages(&list, &pso);
+    assert(list.cmd.shader_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.srv_active_stages == 0);
+    assert(list.cmd.uav_active_stages == 0);
+    assert(list.cmd.rtas_trace_active_stages == 0);
+
+    /* RayQuery compute PSO marks rtas_trace_active_stages and srv_active_stages. */
+    memset(&list, 0, sizeof(list));
+    list.device = &device;
+    list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    pso.compute.code.meta.flags = VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS |
+            VKD3D_SHADER_META_FLAG_NO_SRV_ACCESS | VKD3D_SHADER_META_FLAG_USES_RAY_QUERY;
+    d3d12_command_list_mark_compute_pso_active_stages(&list, &pso);
+    assert(list.cmd.rtas_trace_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.srv_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.uav_active_stages == 0);
+
+    /* Missing hash or replaced shader fails closed conservatively. */
+    memset(&list, 0, sizeof(list));
+    list.device = &device;
+    list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    pso.compute.code.meta.hash = 0;
+    pso.compute.code.meta.flags = VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS | VKD3D_SHADER_META_FLAG_NO_SRV_ACCESS;
+    d3d12_command_list_mark_compute_pso_active_stages(&list, &pso);
+    assert(list.cmd.uav_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.rtas_trace_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 }
 
 static void test_clear_uav_render_pass_compute_chain(void)

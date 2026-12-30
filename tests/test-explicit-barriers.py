@@ -179,6 +179,7 @@ class ExplicitBarriers(unittest.TestCase):
             extract(self.command_text, r"^static VkPipelineStageFlags2 d3d12_pipeline_state_graphics_rtas_trace_stages\(.*?^\}"),
             extract(self.command_text, r"^static bool d3d12_pipeline_state_graphics_has_vertex_input\(.*?^\}"),
             extract(self.command_text, r"^static void d3d12_command_list_mark_graphics_pso_active_stages\(.*?^\}"),
+            extract(self.command_text, r"^static void d3d12_command_list_mark_compute_pso_active_stages\(.*?^\}"),
             extract(self.command_text, r"^static VkAccessFlags2 vk_shader_view_dst_access\(.*?^\}"),
             extract(self.command_text, r"^static VkAccessFlags2 vk_access_flags_strip_reads\([^;]*?\n\{.*?^\}"),
             extract(self.command_text, r"^void d3d12_command_list_consume_clear_uav_global_barrier\([^;]*?\n\{.*?^\}"),
