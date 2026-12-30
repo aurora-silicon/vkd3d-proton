@@ -3425,6 +3425,81 @@ static void test_zero_active_uav_barrier_elision(void)
     assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 }
 
+static void test_copy_dst_deferral_and_vuid_partial_flush(void)
+{
+    struct d3d12_device dev = make_full_device();
+    struct d3d12_command_list cl = make_cl(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 0xD002);
+    struct d3d12_command_list_barrier_batch batch;
+    const VkPipelineStageFlags2 gfx_stages =
+            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    const VkPipelineStageFlags2 all_shader_stages =
+            gfx_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    VkPipelineStageFlags2 src_s, dst_s;
+    VkAccessFlags2 src_a, dst_a;
+
+    cl.cmd.uav_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    cl.cmd.srv_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    cl.cmd.shader_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    d3d12_command_list_barrier_batch_init(&batch);
+
+    /* 1. Cross-layout texture barrier ALL_SHADING/UAV -> COPY|ALL_SHADING (SRV|COPY_SOURCE)
+     *    narrows immediate barrier to COMPUTE -> COMPUTE and defers PRE_RAST|FRAG|COPY. */
+    src_s = all_shader_stages;
+    src_a = VK_ACCESS_2_SHADER_WRITE_BIT;
+    dst_s = all_shader_stages | VK_PIPELINE_STAGE_2_COPY_BIT;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+    assert(d3d12_command_list_narrow_compute_burst_barrier(&cl, &batch,
+            false, true, false, false, false, true, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_IMAGE, 0x6101,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(src_a == VK_ACCESS_2_SHADER_WRITE_BIT);
+    assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(dst_a == VK_ACCESS_2_SHADER_READ_BIT);
+    assert(cl.cmd.pending_uav_dst_stages == (gfx_stages | VK_PIPELINE_STAGE_2_COPY_BIT));
+    assert(cl.cmd.pending_uav_dst_access == (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT));
+
+    /* 2. Pure COMPUTE -> COPY (COPY_DEST) with allow_full_dst_deferral == true defers completely. */
+    src_s = all_shader_stages;
+    src_a = VK_ACCESS_2_SHADER_WRITE_BIT;
+    dst_s = VK_PIPELINE_STAGE_2_COPY_BIT;
+    dst_a = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    assert(d3d12_command_list_narrow_compute_burst_barrier(&cl, &batch,
+            false, true, true, true, false, true, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == 0 && src_a == 0 && dst_s == 0 && dst_a == 0);
+    assert(cl.cmd.pending_uav_dst_unemitted_stages == VK_PIPELINE_STAGE_2_COPY_BIT);
+    assert(cl.cmd.pending_uav_dst_access ==
+            (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT));
+
+    /* 3. VUID-clean partial flush of COPY_BIT (via ALL_TRANSFER_BIT expansion) emits ONLY
+     *    TRANSFER_READ | TRANSFER_WRITE and leaves PRE_RAST|FRAG intact without transfer bits. */
+    assert(d3d12_command_list_has_pending_uav_dst_overlap(&cl, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT));
+    reset_recorded_calls();
+    d3d12_command_list_flush_pending_uav_dst_barrier(&cl, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].srcStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(g_calls[0].mem[0].srcAccessMask == VK_ACCESS_2_SHADER_WRITE_BIT);
+    assert(g_calls[0].mem[0].dstStageMask == VK_PIPELINE_STAGE_2_COPY_BIT);
+    assert(g_calls[0].mem[0].dstAccessMask ==
+            (VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT));
+    assert(cl.cmd.pending_uav_dst_stages == gfx_stages);
+    assert(cl.cmd.pending_uav_dst_unemitted_stages == 0);
+    assert(cl.cmd.pending_uav_dst_access == VK_ACCESS_2_SHADER_READ_BIT);
+
+    /* 4. Remaining ALL_GRAPHICS flush emits ONLY shader read access (no transfer bits). */
+    reset_recorded_calls();
+    d3d12_command_list_flush_pending_uav_dst_barrier(&cl, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
+    assert(g_call_count == 1 && g_calls[0].mem_count == 1);
+    assert(g_calls[0].mem[0].dstStageMask == gfx_stages);
+    assert(!(g_calls[0].mem[0].dstAccessMask &
+            (VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT)));
+    assert(cl.cmd.pending_uav_dst_stages == 0);
+}
+
 int main(void)
 {
     test_lazy_feature_gating();
@@ -3442,6 +3517,7 @@ int main(void)
     test_lazy_indirect_compute_patch_gating();
     test_write_and_attachment_aware_tiler_sync();
     test_zero_active_uav_barrier_elision();
+    test_copy_dst_deferral_and_vuid_partial_flush();
     printf("All explicit barrier tests passed.\n");
     return 0;
 }

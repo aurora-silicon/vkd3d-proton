@@ -960,6 +960,8 @@ static VkPipelineStageFlags2 vk_deferred_uav_expand_stages(VkPipelineStageFlags2
         stages |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
                 VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
     }
+    if (stages & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT)
+        stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
     return stages;
 }
 
@@ -987,6 +989,8 @@ static VkAccessFlags2 vk_filter_deferred_dst_access(VkPipelineStageFlags2 stages
         allowed |= VK_ACCESS_2_INDEX_READ_BIT;
     if (stages & (VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
         allowed |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+    if (stages & (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+        allowed |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
 
     return access & allowed;
 }
@@ -13321,6 +13325,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_
 
     d3d12_command_list_end_current_render_pass(list, true);
     d3d12_command_list_end_transfer_batch(list, 0);
+    d3d12_command_list_flush_pending_uav_dst_barrier(list, VK_PIPELINE_STAGE_2_COPY_BIT);
 
     buffer_copy.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
     buffer_copy.pNext = NULL;
@@ -15247,6 +15252,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
     d3d12_command_list_end_current_render_pass(list, false);
     d3d12_command_list_end_transfer_batch(list, 0);
     d3d12_command_list_begin_transfer(list);
+    d3d12_command_list_flush_pending_uav_dst_barrier(list, VK_PIPELINE_STAGE_2_COPY_BIT);
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
 
@@ -15418,6 +15424,7 @@ static void d3d12_command_list_end_transfer_batch_if_trivial(struct d3d12_comman
 
         /* Emit the copy right away, we don't need to batch up image layout transitions. */
         d3d12_command_list_end_current_render_pass(list, false);
+        d3d12_command_list_flush_pending_uav_dst_barrier(list, VK_PIPELINE_STAGE_2_COPY_BIT);
 
         barriers = d3d12_command_list_barrier_batch_acquire(list);
         d3d12_command_list_before_copy_texture_region(list, barriers, &list->transfer_batch.batch[0]);
@@ -15573,6 +15580,7 @@ static VKD3D_NOINLINE void d3d12_command_list_end_transfer_batch_slow(struct d3d
         case VKD3D_BATCH_TYPE_COPY_IMAGE_TO_BUFFER:
         case VKD3D_BATCH_TYPE_COPY_IMAGE:
             d3d12_command_list_end_current_render_pass(list, false);
+            d3d12_command_list_flush_pending_uav_dst_barrier(list, VK_PIPELINE_STAGE_2_COPY_BIT);
             d3d12_command_list_debug_mark_begin_region(list, "CopyBatch");
             barriers = d3d12_command_list_barrier_batch_acquire(list);
             for (i = 0; i < list->transfer_batch.batch_len; i++)
@@ -15655,6 +15663,8 @@ static void d3d12_command_list_end_wbi_batch(struct d3d12_command_list *list)
         return;
 
     d3d12_command_list_check_end_of_command_list_cleanup(list);
+    if (!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE))
+        d3d12_command_list_flush_pending_uav_dst_barrier(list, VK_PIPELINE_STAGE_2_COPY_BIT);
 
     first = 0;
 
@@ -15747,6 +15757,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
     d3d12_command_list_end_current_render_pass(list, true);
     d3d12_command_list_end_transfer_batch(list, 0);
     d3d12_command_list_begin_transfer(list);
+    d3d12_command_list_flush_pending_uav_dst_barrier(list, VK_PIPELINE_STAGE_2_COPY_BIT);
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
 
@@ -19076,12 +19087,15 @@ static bool d3d12_command_list_narrow_compute_burst_barrier(struct d3d12_command
     VkPipelineStageFlags2 allowed_dst_stages = shader_stages_mask |
             VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
             VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_COPY_BIT;
     VkAccessFlags2 allowed_dst_access = VK_ACCESS_2_SHADER_READ_BIT |
             VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
             VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
             VK_ACCESS_2_INDEX_READ_BIT |
-            VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+            VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+            VK_ACCESS_2_TRANSFER_READ_BIT |
+            VK_ACCESS_2_TRANSFER_WRITE_BIT;
     bool can_narrow_dst;
 
     /* Classify the source synchronization domain:
@@ -23919,6 +23933,8 @@ static void d3d12_command_list_execute_query_resolve(struct d3d12_command_list *
         return;
     }
 
+    d3d12_command_list_flush_pending_uav_dst_barrier(list, VK_PIPELINE_STAGE_2_COPY_BIT);
+
     if (entry->query_type != D3D12_QUERY_TYPE_BINARY_OCCLUSION)
     {
         copy_region.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
@@ -24251,6 +24267,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
     else
     {
         d3d12_command_list_end_current_render_pass(list, true);
+        d3d12_command_list_flush_pending_uav_dst_barrier(list, VK_PIPELINE_STAGE_2_COPY_BIT);
 
         d3d12_command_list_read_query_range(list, query_heap->vk_query_pool, start_index, query_count);
         d3d12_command_list_mark_copy_buffer_write(list, buffer->res.vk_buffer,
@@ -28319,7 +28336,8 @@ static void d3d12_command_list_flush_rtas_batch(struct d3d12_command_list *list)
 
         d3d12_command_list_end_current_render_pass(list, true);
         d3d12_command_list_flush_pending_uav_dst_barrier(list,
-                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                VK_PIPELINE_STAGE_2_COPY_BIT);
         d3d12_command_list_sync_deferred_rtas(list);
         d3d12_command_list_end_transfer_batch(list, 0);
 
