@@ -680,12 +680,6 @@ void vkd3d_physical_device_info_apply_workarounds(struct vkd3d_physical_device_i
     }
 }
 
-#ifndef VK_DRIVER_ID_AURORA_BOREALIS
-#define VKD3D_DRIVER_ID_AURORA_BOREALIS 35u
-#else
-#define VKD3D_DRIVER_ID_AURORA_BOREALIS ((uint32_t)VK_DRIVER_ID_AURORA_BOREALIS)
-#endif
-
 bool vkd3d_driver_id_wraps_ssbo_32bit_before_robustness(VkDriverId driver_id)
 {
     /* In Vulkan, it's more or less UB when accessing a logical array outside its bounds.

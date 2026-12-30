@@ -1260,12 +1260,16 @@ static bool vkd3d_should_enable_rt_position_fetch(
         return false;
 
     /* Standard D3D12 (DXR 1.0/1.1 and SM 6.0-6.9) has no triangle position
-     * fetch opcode; dxil-spirv only emits SPV_KHR_ray_tracing_position_fetch
-     * for NVIDIA NVAPI's NV_EXTN_OP_RT_*TRIANGLE_OBJECT_POSITIONS intrinsics.
-     * Enabling the feature unconditionally forces drivers without free BVH
-     * vertex recovery to retain per-BLAS vertex tables and carry extra hit
-     * state in every ray-tracing shader. */
-    return info->properties2.properties.vendorID == VKD3D_VENDOR_ID_NVIDIA;
+     * fetch opcode; dxil-spirv emits SPV_KHR_ray_tracing_position_fetch for
+     * NV_EXTN_OP_RT_*TRIANGLE_OBJECT_POSITIONS intrinsics (exposed via NVAPI
+     * and vkd3d-proton's vendor-agnostic ID3D12DeviceExt4). Keep the feature
+     * enabled on NVIDIA and Borealis (which decodes FP32 vertices straight
+     * from its 64B hardware triangle leaves with zero BVH/refit overhead),
+     * while avoiding per-BLAS vertex-table retention on drivers that pay for
+     * it unconditionally. */
+    return info->properties2.properties.vendorID == VKD3D_VENDOR_ID_NVIDIA ||
+            (uint32_t)info->vulkan_1_2_properties.driverID == VKD3D_DRIVER_ID_AURORA_BOREALIS ||
+            !strcmp(info->vulkan_1_2_properties.driverName, "Borealis");
 }
 
 static bool vkd3d_should_enable_rt_invocation_reorder(
