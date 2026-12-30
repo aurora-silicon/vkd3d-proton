@@ -392,6 +392,7 @@ enum
     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT = 1ULL << 7,
     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT = 1ULL << 8,
     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT = 1ULL << 9,
+    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT = 1ULL << 2,
     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT = 1ULL << 10,
     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT = 1ULL << 11,
     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT = 1ULL << 12,
@@ -559,9 +560,15 @@ enum
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ = 0x4000,
 };
 
+struct d3d12_compute_pipeline_state
+{
+    struct vkd3d_shader_code code;
+};
+
 struct d3d12_pipeline_state
 {
     struct d3d12_graphics_pipeline_state graphics;
+    struct d3d12_compute_pipeline_state compute;
     enum vkd3d_pipeline_type pipeline_type;
 };
 
@@ -1476,13 +1483,63 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
     pso.pipeline_type = VKD3D_PIPELINE_TYPE_COMPUTE;
     assert(d3d12_pipeline_state_graphics_uav_access_stages(&pso) == gfx_stages);
 
-    /* 9. mark_uav_active_all initializes both masks conservatively (including VERTEX_ATTRIBUTE_INPUT). */
+    /* 9. mark_uav_active_all initializes both masks conservatively (including VERTEX_ATTRIBUTE_INPUT,
+     *    COPY, and DRAW_INDIRECT). */
     memset(&list, 0, sizeof(list));
     list.device = &device;
     list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
     d3d12_command_list_mark_uav_active_all(&list);
     assert(list.cmd.uav_active_stages == all_shader_stages);
-    assert(list.cmd.shader_active_stages == (all_shader_stages | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT));
+    assert(list.cmd.shader_active_stages == (all_shader_stages |
+            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT));
+
+    /* 10. Compute PSO metadata tracks UAV, SRV, and RayQuery active stages precisely. */
+    memset(&list, 0, sizeof(list));
+    memset(&pso, 0, sizeof(pso));
+    list.device = &device;
+    list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    pso.pipeline_type = VKD3D_PIPELINE_TYPE_COMPUTE;
+    pso.compute.code.meta.hash = 0x1234;
+    pso.compute.code.meta.flags = 0; /* UAV + SRV, no RayQuery */
+    d3d12_command_list_mark_compute_pso_active_stages(&list, &pso);
+    assert(list.cmd.shader_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.srv_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.uav_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.rtas_trace_active_stages == 0);
+
+    /* Non-UAV, NO_SRV_ACCESS compute PSO marks only shader_active_stages. */
+    memset(&list, 0, sizeof(list));
+    list.device = &device;
+    list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    pso.compute.code.meta.flags = VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS | VKD3D_SHADER_META_FLAG_NO_SRV_ACCESS;
+    d3d12_command_list_mark_compute_pso_active_stages(&list, &pso);
+    assert(list.cmd.shader_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.srv_active_stages == 0);
+    assert(list.cmd.uav_active_stages == 0);
+    assert(list.cmd.rtas_trace_active_stages == 0);
+
+    /* RayQuery compute PSO marks rtas_trace_active_stages and srv_active_stages. */
+    memset(&list, 0, sizeof(list));
+    list.device = &device;
+    list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    pso.compute.code.meta.flags = VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS |
+            VKD3D_SHADER_META_FLAG_NO_SRV_ACCESS | VKD3D_SHADER_META_FLAG_USES_RAY_QUERY;
+    d3d12_command_list_mark_compute_pso_active_stages(&list, &pso);
+    assert(list.cmd.rtas_trace_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.srv_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.uav_active_stages == 0);
+
+    /* Missing hash or replaced shader fails closed conservatively. */
+    memset(&list, 0, sizeof(list));
+    list.device = &device;
+    list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    pso.compute.code.meta.hash = 0;
+    pso.compute.code.meta.flags = VKD3D_SHADER_META_FLAG_NO_UAV_ACCESS | VKD3D_SHADER_META_FLAG_NO_SRV_ACCESS;
+    d3d12_command_list_mark_compute_pso_active_stages(&list, &pso);
+    assert(list.cmd.uav_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.rtas_trace_active_stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 }
 
 static void test_clear_uav_render_pass_compute_chain(void)
@@ -1527,7 +1584,11 @@ static void test_clear_uav_render_pass_compute_chain(void)
     assert(!d3d12_command_list_clear_uav_pending(&list));
     assert(list.cmd.uav_active_rtas_build_stages & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-    /* Now B transitions UNORDERED_ACCESS -> ALL_SHADER_RESOURCE before a compute read. */
+    /* Now B transitions UNORDERED_ACCESS -> ALL_SHADER_RESOURCE before a compute read.
+     * Because check_render_pass_barrier() already emitted CLEAR -> all_shader_stages
+     * (SHADER_READ | SHADER_WRITE) and no UAV shader ran since, the redundant COMPUTE -> COMPUTE
+     * barrier is elided while non-compute dst stages defer into pending_uav_dst_stages
+     * (which still chains via COMPUTE with g_barriers[0]). */
     memset(&batch, 0, sizeof(batch));
     src_s = all_shader_stages;
     src_a = VK_ACCESS_2_SHADER_WRITE_BIT;
@@ -1540,9 +1601,24 @@ static void test_clear_uav_render_pass_compute_chain(void)
             had_clear_command, true, true, true, true, true, VKD3D_BARRIER_SRC_UAV_ONLY,
             VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == 0 && src_a == 0 && dst_s == 0 && dst_a == 0);
+    assert(list.cmd.deferred_uav_dst_stages == gfx_stages);
+    assert((g_barriers[0].mem[0].dstStageMask & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) ==
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+    /* When B instead transitions UNORDERED_ACCESS -> CONSTANT_BUFFER (UNIFORM_READ, not covered
+     * by SHADER_READ | SHADER_WRITE), the COMPUTE -> COMPUTE barrier MUST still be emitted and
+     * chain with CLEAR -> COMPUTE from check_render_pass_barrier(). */
+    src_s = all_shader_stages;
+    src_a = VK_ACCESS_2_SHADER_WRITE_BIT;
+    dst_s = all_shader_stages;
+    dst_a = VK_ACCESS_2_UNIFORM_READ_BIT;
+    assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, true, true, true, true, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-    /* Verify valid Vulkan execution + memory dependency chain: CLEAR -> COMPUTE -> COMPUTE! */
     assert((g_barriers[0].mem[0].dstStageMask & src_s) == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
     /* Verify RT-enabled queue also includes RAY_TRACING_SHADER_BIT_KHR in dstStageMask. */
@@ -1877,9 +1953,27 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
 
     /* 1c. Buffer ALL_SHADER_RESOURCE -> UAV (allow_war_dst_chain == true):
      * - Drops inactive PRE_RAST from src (keeps FRAG | COMPUTE)
-     * - Flushes pre-existing pending_uav_dst for FRAGMENT before deferring!
+     * - Emitted pending_uav_dst (not in unemitted) does NOT flush mid-burst when src includes COMPUTE;
+     *   unemitted pending_uav_dst for FRAGMENT DOES flush before deferring!
      * - Narrows dst to COMPUTE and defers PRE_RAST | FRAG into pending_uav_dst! */
     list.cmd.deferred_uav_dst_stages = gfx_stages;
+    list.cmd.pending_uav_dst_unemitted_stages = 0;
+    list.cmd.flushed_uav_dst_stages = 0;
+    src_s = all_shader_stages;
+    src_a = VK_ACCESS_2_SHADER_READ_BIT;
+    dst_s = all_shader_stages;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, true, true, false, true, VKD3D_BARRIER_SRC_SRV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+    assert(src_a == 0);
+    assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(list.cmd.flushed_uav_dst_stages == 0);
+    assert(list.cmd.deferred_uav_dst_stages == gfx_stages);
+
+    list.cmd.pending_uav_dst_unemitted_stages = gfx_stages;
     list.cmd.flushed_uav_dst_stages = 0;
     src_s = all_shader_stages;
     src_a = VK_ACCESS_2_SHADER_READ_BIT;
@@ -1894,6 +1988,7 @@ static void test_srv_uav_narrowing_rayquery_and_war_chaining(void)
     assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     assert(list.cmd.flushed_uav_dst_stages == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
     assert(list.cmd.deferred_uav_dst_stages == gfx_stages);
+    list.cmd.pending_uav_dst_unemitted_stages = 0;
 
     /* 1d. After barrier_batch_end clears FRAGMENT via Buf1(FRAG|CS -> CS), Buf2(ALL_SHADER_RESOURCE -> UAV)
      * narrows BOTH src and dst to COMPUTE! */
