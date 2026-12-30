@@ -1476,13 +1476,17 @@ static void test_pso_uav_access_stages_and_compute_burst(void)
     pso.pipeline_type = VKD3D_PIPELINE_TYPE_COMPUTE;
     assert(d3d12_pipeline_state_graphics_uav_access_stages(&pso) == gfx_stages);
 
-    /* 9. mark_uav_active_all initializes both masks conservatively (including VERTEX_ATTRIBUTE_INPUT). */
+    /* 9. mark_uav_active_all initializes both masks conservatively (including VERTEX_ATTRIBUTE_INPUT,
+     *    COPY, and DRAW_INDIRECT). */
     memset(&list, 0, sizeof(list));
     list.device = &device;
     list.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
     d3d12_command_list_mark_uav_active_all(&list);
     assert(list.cmd.uav_active_stages == all_shader_stages);
-    assert(list.cmd.shader_active_stages == (all_shader_stages | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT));
+    assert(list.cmd.shader_active_stages == (all_shader_stages |
+            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT));
 }
 
 static void test_clear_uav_render_pass_compute_chain(void)

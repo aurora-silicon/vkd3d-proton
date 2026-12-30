@@ -2689,7 +2689,9 @@ static void test_barrier_dst_chain_tracking(void)
     assert(cl.cmd.shader_active_stages == 0);
     assert(cl.cmd.barrier_chain_count == 1);
     assert(cl.cmd.barrier_chains[0].dst_stages ==
-            (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+            (VK_PIPELINE_STAGE_2_COPY_BIT |
+             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
 
     /* Compute burst after aliasing barrier keeps ONLY COMPUTE_SHADER_BIT. */
     cl.cmd.uav_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -3500,6 +3502,131 @@ static void test_copy_dst_deferral_and_vuid_partial_flush(void)
     assert(cl.cmd.pending_uav_dst_stages == 0);
 }
 
+static void test_copy_and_draw_indirect_war_narrowing(void)
+{
+    struct d3d12_device dev = make_full_device();
+    struct d3d12_command_list cl = make_cl(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 0xD003);
+    struct d3d12_command_list_barrier_batch batch;
+    const VkPipelineStageFlags2 gfx_stages =
+            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    const VkPipelineStageFlags2 all_shader_stages =
+            gfx_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    VkPipelineStageFlags2 src_s, dst_s;
+    VkAccessFlags2 src_a, dst_a;
+
+    /* 1. Global COPY -> ALL_COMMANDS drains COPY_BIT from shader_active_stages. */
+    cl.cmd.shader_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_barrier_batch_add_global_transition(&cl, &batch,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    d3d12_command_list_barrier_batch_end(&cl, &batch);
+    assert(!(cl.cmd.shader_active_stages & VK_PIPELINE_STAGE_2_COPY_BIT));
+    assert(cl.cmd.shader_active_stages & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+
+    /* 2. Cross-layout texture WAR COPY|ALL_SHADING -> ALL_SHADING (SRV|COPY_SOURCE -> UAV)
+     *    strips inactive COPY_BIT and narrows to COMPUTE -> COMPUTE + deferred PRE_RAST|FRAG. */
+    cl.cmd.shader_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    cl.cmd.srv_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    cl.cmd.uav_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    src_s = all_shader_stages | VK_PIPELINE_STAGE_2_COPY_BIT;
+    src_a = 0;
+    dst_s = all_shader_stages;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    assert(d3d12_command_list_narrow_compute_burst_barrier(&cl, &batch,
+            false, true, false, false, false, true, VKD3D_BARRIER_SRC_OTHER,
+            VKD3D_BARRIER_CHAIN_SCOPE_IMAGE, 0x6201,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(cl.cmd.pending_uav_dst_stages == gfx_stages);
+
+    /* 3. When COPY_BIT IS active in shader_active_stages, COPY_BIT is retained. */
+    cl.cmd.pending_uav_dst_stages = 0;
+    cl.cmd.shader_active_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    src_s = all_shader_stages | VK_PIPELINE_STAGE_2_COPY_BIT;
+    src_a = 0;
+    dst_s = all_shader_stages;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    assert(!d3d12_command_list_narrow_compute_burst_barrier(&cl, &batch,
+            false, true, false, false, false, true, VKD3D_BARRIER_SRC_OTHER,
+            VKD3D_BARRIER_CHAIN_SCOPE_IMAGE, 0x6202,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT));
+    assert(dst_s == all_shader_stages);
+
+    /* 4. Global DRAW_INDIRECT -> ALL_SHADING (INDIRECT_ARG -> UAV) when DRAW_INDIRECT is active
+     *    narrows dst to COMPUTE and defers PRE_RAST|FRAG via allow_war_dst_chain. */
+    cl.cmd.shader_active_stages = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    src_s = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    src_a = 0;
+    dst_s = all_shader_stages;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    assert(d3d12_command_list_narrow_compute_burst_barrier(&cl, &batch,
+            false, true, true, true, false, true, VKD3D_BARRIER_SRC_OTHER,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+    assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(cl.cmd.pending_uav_dst_stages == gfx_stages);
+
+    /* 5. After DRAW_INDIRECT -> COMPUTE drains DRAW_INDIRECT into shader_compute_chained_stages,
+     *    a later DRAW_INDIRECT -> COPY (omitting COMPUTE) still retains DRAW_INDIRECT. */
+    d3d12_command_list_barrier_batch_init(&batch);
+    d3d12_command_list_barrier_batch_add_global_transition(&cl, &batch,
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 0,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    d3d12_command_list_barrier_batch_end(&cl, &batch);
+    assert(!(cl.cmd.shader_active_stages & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT));
+    assert(cl.cmd.shader_compute_chained_stages & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+
+    src_s = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    src_a = 0;
+    dst_s = VK_PIPELINE_STAGE_2_COPY_BIT;
+    dst_a = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    d3d12_command_list_narrow_compute_burst_barrier(&cl, &batch,
+            false, true, true, true, false, true, VKD3D_BARRIER_SRC_OTHER,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a);
+    assert(src_s == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+
+    /* 6. Once DRAW_INDIRECT is fully drained (neither active nor compute-chained, no pending
+     *    DRAW_INDIRECT deferral, no chain anchor), DRAW_INDIRECT -> ALL_SHADING elides completely. */
+    cl.cmd.shader_active_stages = 0;
+    cl.cmd.shader_compute_chained_stages = 0;
+    cl.cmd.srv_active_stages = 0;
+    cl.cmd.srv_compute_chained_stages = 0;
+    cl.cmd.uav_active_stages = 0;
+    cl.cmd.pending_uav_dst_stages = 0;
+    cl.cmd.barrier_chain_count = 0;
+    src_s = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    src_a = 0;
+    dst_s = all_shader_stages;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    assert(d3d12_command_list_narrow_compute_burst_barrier(&cl, &batch,
+            false, true, true, true, false, true, VKD3D_BARRIER_SRC_OTHER,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == 0 && src_a == 0 && dst_s == 0 && dst_a == 0);
+
+    /* 7. If pending_uav_dst_stages holds DRAW_INDIRECT, it MUST NOT elide. */
+    cl.cmd.pending_uav_dst_stages = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    src_s = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    src_a = 0;
+    dst_s = all_shader_stages;
+    dst_a = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    d3d12_command_list_narrow_compute_burst_barrier(&cl, &batch,
+            false, true, true, true, false, true, VKD3D_BARRIER_SRC_OTHER,
+            VKD3D_BARRIER_CHAIN_SCOPE_GLOBAL, 0,
+            &src_s, &src_a, &dst_s, &dst_a);
+    assert(src_s == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+}
+
 int main(void)
 {
     test_lazy_feature_gating();
@@ -3518,6 +3645,7 @@ int main(void)
     test_write_and_attachment_aware_tiler_sync();
     test_zero_active_uav_barrier_elision();
     test_copy_dst_deferral_and_vuid_partial_flush();
+    test_copy_and_draw_indirect_war_narrowing();
     printf("All explicit barrier tests passed.\n");
     return 0;
 }
