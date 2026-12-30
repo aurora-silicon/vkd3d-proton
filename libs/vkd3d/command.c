@@ -30228,7 +30228,8 @@ static void d3d12_command_list_process_enhanced_barrier_texture(struct d3d12_com
                 &vk_transition.srcStageMask, &vk_transition.srcAccessMask,
                 &vk_transition.dstStageMask, &vk_transition.dstAccessMask);
 
-        if (vk_transition.srcStageMask || vk_transition.dstStageMask || !same_layout)
+        if (!same_layout || vk_transition.dstStageMask ||
+                vk_transition.dstAccessMask || vk_transition.srcAccessMask)
         {
             if (d3d12_command_list_has_pending_uav_dst_overlap(list, vk_transition.srcStageMask))
             {
