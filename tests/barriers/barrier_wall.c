@@ -1527,7 +1527,11 @@ static void test_clear_uav_render_pass_compute_chain(void)
     assert(!d3d12_command_list_clear_uav_pending(&list));
     assert(list.cmd.uav_active_rtas_build_stages & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-    /* Now B transitions UNORDERED_ACCESS -> ALL_SHADER_RESOURCE before a compute read. */
+    /* Now B transitions UNORDERED_ACCESS -> ALL_SHADER_RESOURCE before a compute read.
+     * Because check_render_pass_barrier() already emitted CLEAR -> all_shader_stages
+     * (SHADER_READ | SHADER_WRITE) and no UAV shader ran since, the redundant COMPUTE -> COMPUTE
+     * barrier is elided while non-compute dst stages defer into pending_uav_dst_stages
+     * (which still chains via COMPUTE with g_barriers[0]). */
     memset(&batch, 0, sizeof(batch));
     src_s = all_shader_stages;
     src_a = VK_ACCESS_2_SHADER_WRITE_BIT;
@@ -1540,9 +1544,24 @@ static void test_clear_uav_render_pass_compute_chain(void)
             had_clear_command, true, true, true, true, true, VKD3D_BARRIER_SRC_UAV_ONLY,
             VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
             &src_s, &src_a, &dst_s, &dst_a));
+    assert(src_s == 0 && src_a == 0 && dst_s == 0 && dst_a == 0);
+    assert(list.cmd.deferred_uav_dst_stages == gfx_stages);
+    assert((g_barriers[0].mem[0].dstStageMask & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) ==
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+    /* When B instead transitions UNORDERED_ACCESS -> CONSTANT_BUFFER (UNIFORM_READ, not covered
+     * by SHADER_READ | SHADER_WRITE), the COMPUTE -> COMPUTE barrier MUST still be emitted and
+     * chain with CLEAR -> COMPUTE from check_render_pass_barrier(). */
+    src_s = all_shader_stages;
+    src_a = VK_ACCESS_2_SHADER_WRITE_BIT;
+    dst_s = all_shader_stages;
+    dst_a = VK_ACCESS_2_UNIFORM_READ_BIT;
+    assert(d3d12_command_list_narrow_compute_burst_barrier(&list, &batch,
+            false, true, true, true, true, true, VKD3D_BARRIER_SRC_UAV_ONLY,
+            VKD3D_BARRIER_CHAIN_SCOPE_BUFFER, 0,
+            &src_s, &src_a, &dst_s, &dst_a));
     assert(src_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     assert(dst_s == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-    /* Verify valid Vulkan execution + memory dependency chain: CLEAR -> COMPUTE -> COMPUTE! */
     assert((g_barriers[0].mem[0].dstStageMask & src_s) == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
     /* Verify RT-enabled queue also includes RAY_TRACING_SHADER_BIT_KHR in dstStageMask. */

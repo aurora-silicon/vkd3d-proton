@@ -19156,6 +19156,52 @@ static bool d3d12_command_list_narrow_compute_burst_barrier(struct d3d12_command
                     !other_src_stages &&
                     !(stripped_src_access & ~allowed_src_access))
             {
+                if (src_is_uav_only &&
+                        allow_dst_narrowing && allow_full_dst_deferral &&
+                        !(stripped_src_access & ~VK_ACCESS_2_SHADER_WRITE_BIT) &&
+                        *dst_stages &&
+                        !(*dst_stages & ~allowed_dst_stages) &&
+                        !(*dst_access & ~allowed_dst_access) &&
+                        (!(*dst_stages & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR) ||
+                         (*dst_access & (VK_ACCESS_2_SHADER_READ_BIT |
+                                 VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                 VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR))) &&
+                        (!(*dst_stages & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) ||
+                         !(*dst_access & (VK_ACCESS_2_UNIFORM_READ_BIT |
+                                 VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                 VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR))))
+                {
+                    VkPipelineStageFlags2 chain_req = d3d12_command_list_required_barrier_chain_stages(list,
+                            scope_mask, resource_handle, src_is_uav_only, orig_src_stages,
+                            narrowable_src_stages, 0);
+                    if ((narrowable_src_stages & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR) &&
+                            list->cmd.pending_rtas_war_src_stages)
+                        chain_req |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+
+                    /* No UAV writer stage in orig_src_stages is active (an earlier global UAV
+                     * barrier already made prior UAV writes available and visible to COMPUTE for
+                     * SHADER_READ | SHADER_WRITE), and no layout transition or barrier chain
+                     * requires emitting an immediate barrier. Elide the redundant COMPUTE barrier
+                     * and defer any non-compute destination stages into pending_uav_dst_stages. */
+                    if (!chain_req)
+                    {
+                        VkPipelineStageFlags2 non_compute_dst =
+                                *dst_stages & ~VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        if (non_compute_dst)
+                        {
+                            d3d12_command_list_defer_uav_dst_stages(list, stripped_src_access,
+                                    non_compute_dst, *dst_access, true);
+                            if (stripped_src_access)
+                                list->cmd.pending_uav_dst_unemitted_stages |= non_compute_dst;
+                        }
+                        *src_stages = 0;
+                        *src_access = 0;
+                        *dst_stages = 0;
+                        *dst_access = 0;
+                        return true;
+                    }
+                }
+
                 surviving = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
                 can_narrow = true;
             }
