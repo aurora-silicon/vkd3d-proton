@@ -28014,7 +28014,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
                 {
                     /* Purely here so that we can observe correct loadOp compatibility. */
 
-                    if (rt[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+                    if (rt->BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
                     {
                         /* If we're trying to resume and we're not at the start of a command buffer,
                          * we're doing incremental rendering, so we cannot clear. */
@@ -28022,9 +28022,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
                         list->rendering_info.rtv[rt_index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                         /* Kinda meaningless, but it technically has to match too. */
                         vk_clear_color_value_from_d3d12(&list->rendering_info.rtv[rt_index].clearValue.color,
-                                &rt[i].BeginningAccess.Clear.ClearValue);
+                                &rt->BeginningAccess.Clear.ClearValue);
                     }
-                    else if (rt[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD)
+                    else if (rt->BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD)
                     {
                         list->rendering_info.rtv[rt_index].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
                     }
