@@ -48,6 +48,11 @@ class TypedUAVCounter(unittest.TestCase):
     def test_typed_uav_counter_paths(self):
         enums = extract(self.header_text, r"^enum vkd3d_bindless_flags\n\{.*?^\};")
         code = "".join([
+            extract(self.header_text, r"^#define VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK [^\n]+"),
+            extract(self.header_text, r"^#define VKD3D_RESOURCE_EMBEDDED_CACHED_MASK [^\n]+"),
+            extract(self.header_text, r"^struct d3d12_desc_split_embedded\n\{.*?^\};"),
+            extract(self.header_text, r"^static inline struct d3d12_desc_split_embedded d3d12_desc_decode_embedded_resource_va\(.*?^\}"),
+            extract(self.resource_text, r"^static void vkd3d_create_buffer_uav_embedded\([^;]*?^\{" + r".*?^\}"),
             extract(self.header_text, r"^static inline bool d3d12_device_use_typed_uav_counter\(.*?^\}"),
             extract(self.state_text, r"^static uint32_t vkd3d_bindless_state_get_bindless_flags\(.*?^\}"),
             extract(self.state_text, r"^static void d3d12_root_signature_init_srv_uav_binding\([^;]*?^\{" + r".*?^\}"),

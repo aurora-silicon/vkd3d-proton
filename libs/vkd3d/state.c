@@ -8863,11 +8863,10 @@ static uint32_t vkd3d_bindless_state_get_bindless_flags(struct d3d12_device *dev
                 device_info->descriptor_buffer_properties.bufferlessPushDescriptors))))
         flags |= VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV;
 
-    if ((device_info->properties2.properties.vendorID == VKD3D_VENDOR_ID_NVIDIA ||
-            d3d12_device_uses_borealis_queue_policy(device)) &&
+    if (device_info->properties2.properties.vendorID == VKD3D_VENDOR_ID_NVIDIA &&
             !(flags & VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV))
     {
-        /* On NVIDIA and Borealis, it's preferable to hoist CBVs to push descriptors if we can.
+        /* On NVIDIA, it's preferable to hoist CBVs to push descriptors if we can.
          * Hoisting is only safe with push descriptors since we need to consider
          * robustness as well for STATIC_KEEPING_BUFFER_BOUNDS_CHECKS. */
         flags |= VKD3D_HOIST_STATIC_TABLE_CBV;
@@ -8900,6 +8899,16 @@ static uint32_t vkd3d_bindless_state_get_bindless_flags(struct d3d12_device *dev
     {
         INFO("Device does not support VK_EXT_mutable_descriptor_type (or VALVE).\n");
         flags &= ~VKD3D_BINDLESS_MUTABLE_TYPE_RAW_SSBO;
+    }
+
+    if (d3d12_device_uses_borealis_queue_policy(device) &&
+            !(flags & (VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV | VKD3D_BINDLESS_MUTABLE_EMBEDDED)))
+    {
+        /* On Borealis, hoist static-table CBVs to push descriptors only when
+         * single-buffer embedded mutable descriptors are unavailable; embedded
+         * mutable drops shader-visible CPU metadata and avoids the split heap
+         * plus per-table vkCmdPushDescriptorSetKHR uploads. */
+        flags |= VKD3D_HOIST_STATIC_TABLE_CBV;
     }
 
     /* Shorthand formulation to make future checks nicer. */
@@ -9331,6 +9340,10 @@ static HRESULT vkd3d_bindless_state_init_legacy(struct vkd3d_bindless_state *bin
 
     if (d3d12_device_uses_descriptor_buffers(device))
     {
+        bindless_state->packed_raw_buffer_offset =
+                vkd3d_bindless_embedded_mutable_raw_buffer_offset(device);
+        bindless_state->packed_metadata_offset =
+                vkd3d_bindless_embedded_mutable_packed_metadata_offset(device);
         vkd3d_bindless_state_init_null_descriptor_payloads(bindless_state, device);
         /* cbv_srv_uav_size is computed while setting up null payload. */
         bindless_state->sampler_size =
@@ -9339,10 +9352,6 @@ static HRESULT vkd3d_bindless_state_init_legacy(struct vkd3d_bindless_state *bin
                 vkd3d_log2i(bindless_state->cbv_srv_uav_size);
         bindless_state->sampler_size_log2 =
                 vkd3d_log2i(bindless_state->sampler_size);
-        bindless_state->packed_raw_buffer_offset =
-                vkd3d_bindless_embedded_mutable_raw_buffer_offset(device);
-        bindless_state->packed_metadata_offset =
-                vkd3d_bindless_embedded_mutable_packed_metadata_offset(device);
     }
 
     return S_OK;

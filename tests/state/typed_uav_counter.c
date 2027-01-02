@@ -34,8 +34,8 @@ typedef uintptr_t vkd3d_cpu_descriptor_va_t;
 #define VKD3D_VENDOR_ID_NVIDIA 0x10deu
 #define VKD3D_VENDOR_ID_QUALCOMM 0x5143u
 
-#define VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT 1000316000u
-#define VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT 1000316001u
+#define VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT 1000316004u
+#define VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT 1000316003u
 
 #define VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER 5u
 #define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER 7u
@@ -266,6 +266,7 @@ struct d3d12_resource
 struct vkd3d_bindless_state
 {
     uint32_t flags;
+    uint32_t packed_raw_buffer_offset;
 };
 
 struct vkd3d_physical_device_info
@@ -357,6 +358,7 @@ struct recorded_descriptor
     size_t data_size;
 };
 
+static _Alignas(32) uint8_t embedded_slot[128];
 static struct recorded_descriptor recorded_set0;
 static struct recorded_descriptor recorded_set1;
 static struct d3d12_desc_split active_desc_split;
@@ -371,9 +373,18 @@ static void stub_vkGetDescriptorEXT(VkDevice device, const VkDescriptorGetInfoEX
     struct recorded_descriptor *dst = NULL;
     const VkDescriptorAddressInfoEXT *addr = NULL;
 
-    if (descriptor == active_desc_split.heap->payloads[0])
+    assert(info->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT);
+    assert(!info->pNext);
+    if (descriptor == embedded_slot || descriptor == embedded_slot + 96)
+    {
+        bool raw = descriptor == embedded_slot + 96;
+        assert(data_size == (raw ? 32u : 96u));
+        dst = raw ? &recorded_set1 : &recorded_set0;
+        memset(descriptor, raw ? 0x77 : 0x55, data_size);
+    }
+    else if (active_desc_split.heap && descriptor == active_desc_split.heap->payloads[0])
         dst = &recorded_set0;
-    else if (descriptor == active_desc_split.heap->payloads[1])
+    else if (active_desc_split.heap && descriptor == active_desc_split.heap->payloads[1])
         dst = &recorded_set1;
     assert(dst != NULL);
 
@@ -382,6 +393,8 @@ static void stub_vkGetDescriptorEXT(VkDevice device, const VkDescriptorGetInfoEX
     else if (info->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
         addr = info->data.pStorageTexelBuffer;
     assert(addr != NULL);
+    assert(addr->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT);
+    assert(!addr->pNext);
 
     dst->written = true;
     dst->via_cached_null = false;
@@ -626,6 +639,25 @@ static void vkd3d_descriptor_debug_write_descriptor(void *heap_info, uint64_t he
         uint32_t offset, vkd3d_descriptor_qa_flags flags, uint64_t view_cookie)
 {
     recorded_qa_flags = flags;
+}
+
+/* The shader-visible slot has no CPU metadata. */
+struct d3d12_desc_split_metadata
+{
+    struct vkd3d_descriptor_metadata_view *view;
+};
+
+static struct d3d12_desc_split_metadata d3d12_desc_decode_metadata(
+        struct d3d12_device *device, vkd3d_cpu_descriptor_va_t va)
+{
+    assert(va == (uintptr_t)embedded_slot);
+    return (struct d3d12_desc_split_metadata){NULL};
+}
+
+static void d3d12_descriptor_heap_write_null_descriptor_template_embedded(
+        struct d3d12_device *device, vkd3d_cpu_descriptor_va_t va, VkDescriptorType type)
+{
+    assert(0 && "Unexpected NULL resource");
 }
 
 #include "functions.h"
@@ -903,10 +935,47 @@ static void test_create_buffer_uav_descriptors(void)
     assert(recorded_set0.format == VK_FORMAT_R32G32B32A32_UINT);
 }
 
+static void test_embedded_buffer_uav_counter(void)
+{
+    struct d3d12_resource buf = { { 0x10000000ull, 0x4000, 11 }, true };
+    struct d3d12_resource ctr = { { 0x20000000ull, 0x2000, 22 }, true };
+    D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {0};
+    struct d3d12_device dev;
+    size_t i;
+
+    init_base_device(&dev);
+    dev.stub_uses_descriptor_buffers = true;
+    dev.device_info.descriptor_buffer_properties.robustStorageBufferDescriptorSize = 32;
+    dev.device_info.descriptor_buffer_properties.robustStorageTexelBufferDescriptorSize = 96;
+    dev.bindless_state.flags = VKD3D_BINDLESS_MUTABLE_TYPE | VKD3D_BINDLESS_MUTABLE_EMBEDDED |
+            VKD3D_BINDLESS_RAW_SSBO |
+            VKD3D_BINDLESS_TYPED_UAV_COUNTER | VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED;
+    dev.bindless_state.packed_raw_buffer_offset = 96;
+    desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    desc.Buffer.FirstElement = 2;
+    desc.Buffer.NumElements = 64;
+    desc.Buffer.StructureByteStride = 16;
+    desc.Buffer.CounterOffsetInBytes = 4096;
+
+    memset(&recorded_set0, 0, sizeof(recorded_set0));
+    memset(&recorded_set1, 0, sizeof(recorded_set1));
+    memset(embedded_slot, 0xcc, sizeof(embedded_slot));
+    vkd3d_create_buffer_uav_embedded((uintptr_t)embedded_slot, &dev, &buf, &ctr, &desc);
+    assert(recorded_set0.written && recorded_set0.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+    assert(recorded_set0.address == 0x20001000ull && recorded_set0.range == sizeof(uint32_t));
+    assert(recorded_set0.format == VK_FORMAT_R32_UINT);
+    assert(recorded_set1.written && recorded_set1.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    assert(recorded_set1.address == 0x10000020ull && recorded_set1.range == 1024);
+    assert(recorded_set1.format == VK_FORMAT_UNDEFINED);
+    for (i = 0; i < sizeof(embedded_slot); ++i)
+        assert(embedded_slot[i] == (i < 96 ? 0x55 : 0x77));
+}
+
 int main(void)
 {
     test_bindless_flags_selection();
     test_root_signature_aux_bindings();
+    test_embedded_buffer_uav_counter();
     test_create_buffer_uav_descriptors();
     printf("All typed UAV counter tests passed.\n");
     return 0;
